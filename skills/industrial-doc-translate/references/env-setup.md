@@ -50,6 +50,6 @@ bash "$SKILL_DIR/scripts/doctor.sh" --setup ocr                                 
 ## 四、云电脑 Fallback 降级、版本与字体注意
 
 - **诚实降级**：当云电脑未预装 `lxml` / `PyMuPDF` / `RapidOCR` 时，原位写回脚本明确报错拒绝冒险写入（严禁用标准库 `ElementTree` 回写 Word/Excel），改为交付独立双语 HTML、Chrome 美化排版，或导出 SQLite 任务包回本机继续高保真回填（零重复翻译）。
-- **4 版本戳防旧 VM 缓存冲突**：每次探查打印 `build_version`（`1.1.1`）、`glossary_version`、`template_version`、`manifest_schema_version`；旧版脚本打开高版本任务库直接拒写。
+- **4 版本戳防旧 VM 缓存冲突**：每次探查打印 `build_version`（`1.1.2`）、`glossary_version`、`template_version`、`manifest_schema_version`；旧版脚本打开高版本任务库直接拒写。
 - **5 语种字体覆盖**：Chrome / Typst 模板均优先加载比例拉丁/西里尔字体（`Helvetica Neue` / `Arial` / `DejaVu Sans`），再回退 CJK 字体（`Hiragino Sans GB` / `PingFang SC` / `Noto Sans CJK SC`），确保中、英、德（`äöüß` 与长复合词折行）、西（`áéíóúñ¿¡`）、俄（西里尔字母）及工程符号（`Ø±≥≤Ra`）排版清晰。
 - **macOS Headless LibreOffice CJK 字体（已知 P2 边界）**：在 macOS 上用无头 `soffice --headless --convert-to pdf` 渲染含中文的 Word/Excel 预览时，若发现系统未自动挂载中文字体，可通过 `FONTCONFIG_FILE` 指向含 `/System/Library/Fonts` 与 `/Library/Fonts` 的临时配置即可正常出字（源 `.docx`/`.xlsx` 文件本身无损）。

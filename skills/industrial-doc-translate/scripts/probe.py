@@ -19,7 +19,7 @@ import zipfile
 from pathlib import Path
 
 VERSIONS = {
-    "build_version": "1.1.1",
+    "build_version": "1.1.2",
     "glossary_version": "1.0.0",
     "template_version": "1.0.0",
     "manifest_schema_version": 1,
