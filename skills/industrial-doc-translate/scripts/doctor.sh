@@ -300,6 +300,10 @@ with tempfile.TemporaryDirectory(prefix="idt_selftest_") as td:
         [sys.executable, str(skill_dir / "scripts/manifest.py"), "--self-test"],
         capture_output=True, text=True, check=True,
     )
+    subprocess.run(
+        [sys.executable, str(skill_dir / "scripts/crop_visuals.py"), "--self-test"],
+        capture_output=True, text=True, check=True,
+    )
 print(f"OK industrial-doc-translate offline self-test passed ({len(packs)} packs, {len(py_scripts)} scripts)")
 PY
 }

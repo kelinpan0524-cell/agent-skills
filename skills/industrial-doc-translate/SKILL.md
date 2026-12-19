@@ -1,14 +1,14 @@
 ---
 name: industrial-doc-translate
 description: 细分行业通用多格式翻译：面向汽配与制造业术语，支持表格、文档、PDF 与图片原样直翻、美化重排及双语对照，默认本机满血、支持云电脑轻量兜底，含自动询问、断点续传与语义质检。
-version: 1.1.1
+version: 1.1.2
 author: Kelin Pan (kelinpan0524-cell), Antigravity
 license: MIT
 platforms: [macos, linux, windows]
 metadata:
-  version: "1.1.1"
+  version: "1.1.2"
   display_name: 禾田多格式与图纸翻译
-  display_description: 面向汽配与制造业的中/英/德/西/俄五语多格式翻译（内置 250 条工业词库），支持 Word/Excel/PDF/云文档原样直翻（保公式样式）与美化双语对照，工程图纸、大量图片与扫描件默认优先走豆包多模态视觉识图（零 PyTorch/Docling 依赖）。
+  display_description: 面向汽配与制造业的中/英/德/西/俄五语多格式翻译（内置 250 条工业词库），支持 Word/Excel/PDF/云文档原样直翻（保公式样式）、美化双语对照及扫描带图表无损裁图重建，图纸与大量图片默认优先走豆包多模态视觉识图（零 PyTorch 依赖，保留本地 OCR 可选兜底）。
   hermes:
     tags: [翻译, 制造业, 汽配, 术语, 多格式, Excel, PDF, Word, 图片]
     related_skills: []
@@ -105,8 +105,10 @@ bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_xlsx.py" exp
 # Word：lxml 手术回填（保 mc:Ignorable/媒体/域/超链接/书签 + 1-to-1 同步 Fallback + 可选 LibreOffice 验真）
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_docx.py" apply <输入.docx> --db work/docx.sqlite --out work/out.docx --verify-libreoffice
 
-# PDF：原件副本试排回填（防误擦邻行锁定数字，溢出进 overflow.html，保链接/TOC 并子集化字体）；扫描页优先用豆包/多模态视觉模型直接读图翻译
+# PDF：原件副本试排回填（防误擦邻行锁定数字，溢出进 overflow.html，保链接/TOC 并子集化字体）；
+# 扫描页默认走豆包/多模态视觉模型；若扫描件表格里含大量须原样保留的商标/图标/产品小图，用 crop_visuals.py 无损裁图去边角残字后嵌回 HTML→Chrome 重建 PDF：
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_pdf.py" apply <输入.pdf> --db work/pdf.sqlite --out work/out.pdf --overflow-html work/overflow.html
+bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/crop_visuals.py" <扫描.pdf> --spec work/crops.json --out-dir work/assets
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_pdf.py" run-babeldoc <输入.pdf> --out-dir work/babeldoc --packs "$PACKS"
 
 # 图片：工程图默认三件套；白底铭牌仅限无损 .png 原位替字（保 RGBA + 落盘重读像素 Diff=0）；宣传图 2× 重排
