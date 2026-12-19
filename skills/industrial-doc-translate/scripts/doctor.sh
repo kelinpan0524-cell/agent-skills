@@ -21,36 +21,50 @@ run_self_test() {
   local py
   py="$(pick_python)"
   "${py}" - "${SKILL_DIR}" <<'PY'
-import json, pathlib, sqlite3, subprocess, sys, tempfile
+import json, pathlib, py_compile, subprocess, sys, tempfile
 
 skill_dir = pathlib.Path(sys.argv[1])
-packs = [skill_dir / "packs/L0-industrial-core.json", skill_dir / "packs/auto-chassis-mfg.json"]
+expected_packs = [
+    "L0-industrial-core.json",
+    "auto-chassis-mfg.json",
+    "mfg-process-materials.json",
+    "quality-iatf16949.json",
+    "trade-logistics.json",
+]
+packs = [skill_dir / "packs" / name for name in expected_packs]
 for p in packs:
+    assert p.is_file(), f"missing pack {p}"
     data = json.loads(p.read_text(encoding="utf-8"))
     assert "pack_id" in data and "schema_version" in data, f"bad pack {p}"
 
+py_scripts = sorted((skill_dir / "scripts").glob("*.py"))
+assert len(py_scripts) >= 7, f"expected >=7 python scripts, found {len(py_scripts)}"
+
 with tempfile.TemporaryDirectory(prefix="idt_selftest_") as td:
     td_path = pathlib.Path(td)
+    # 0. 全量脚本语法编译校验（写入临时目录，不污染仓库）
+    for sp in py_scripts:
+        py_compile.compile(str(sp), cfile=str(td_path / f"{sp.stem}.pyc"), doraise=True)
     # 1. probe --env-only
     out_probe = td_path / "probe.json"
-    r = subprocess.run(
+    subprocess.run(
         [sys.executable, str(skill_dir / "scripts/probe.py"), "--env-only", "--out", str(out_probe)],
         capture_output=True, text=True, check=True,
     )
     rep = json.loads(out_probe.read_text(encoding="utf-8"))
     assert rep["unlocked"]["L0_stdlib_core"] is True
-    # 2. glossary_qa self-check
-    r2 = subprocess.run(
+    # 2. glossary_qa self-check（加载全部 5 个内置词库）
+    subprocess.run(
         [sys.executable, str(skill_dir / "scripts/glossary_qa.py"), "--self-test",
          "--packs", ",".join(str(p) for p in packs)],
         capture_output=True, text=True, check=True,
     )
     # 3. manifest self-check
-    r3 = subprocess.run(
+    subprocess.run(
         [sys.executable, str(skill_dir / "scripts/manifest.py"), "--self-test"],
         capture_output=True, text=True, check=True,
     )
-print("OK industrial-doc-translate offline self-test passed")
+print(f"OK industrial-doc-translate offline self-test passed ({len(packs)} packs, {len(py_scripts)} scripts)")
 PY
 }
 

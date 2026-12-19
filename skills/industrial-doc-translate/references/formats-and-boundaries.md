@@ -2,41 +2,43 @@
 
 所有格式以**“绝不静默算错数据、绝不篡改零件外形与公差、失败保留原件并给干净退路”**为最高原则。
 
-## 一、Excel（`.xlsx`）
+## 一、Excel（`.xlsx`，`adapter_xlsx.py`）
 
 1. **逐格建单，严禁按 `sharedStrings.xml` 暴力去重**：
-   - **公式静默算错陷阱**：例如 `=IF(A2=B2,1,0)` 不含双引号，若仅翻译 A2 而 B2 未同步，公式文本与引用均未变化，但业务结果会静默从 `1` 变成 `0`。
-   - **同词多义陷阱**：如「套」在计量单位列为 `Set`，在零件名列为 `Sleeve`；「黑」在颜色列为 `Black`，在表面处理列需结合实际工艺判断。
-   - **无共享串表兼容**：规范允许工作簿不含 `sharedStrings.xml`，直接用 `inlineStr`，抽取器必须同时覆盖 `t="s"` 和 `t="inlineStr"`。
-2. **保守活表策略**：遇到复杂公式、跨表条件引用、定义名称或无法证明计算结果不变的工作簿，默认保留原活表不硬改，另交带精确单元格坐标的双语对照表。
+   - **公式静默算错陷阱**：如 `=IF(A2=B2,1,0)` 不含双引号，仅翻 A2 而 B2 未同步会导致结果静默翻转；`extract` 自动扫描公式依赖（含 `INDIRECT`/`OFFSET` 全表保护），将受引用单元格标为 `formula_dependency_protected`。
+   - **同词多义陷阱**：按 `Sheet + 表头 + 列角色` 隔离 `cache_key`（如「套」在零件名列为 `Sleeve`、计量单位列为 `Set`；「黑」在表面处理列为 `Black Oxide`、颜色列为 `Black`）。
+   - **无共享串表兼容**：同时覆盖 `t="s"` 与 `t="inlineStr"`。
+2. **保守活表策略**：复杂活公式表保留原表不冒险硬改，使用 `export-bilingual-xlsx`（`openpyxl`）导出含「双语对照 + 汇总」双 Sheet 的独立工作簿。
 3. **现代单元格嵌图保护**：
-   - 严禁模式 A 用 `openpyxl` load→save 覆盖回存——实测会直接清空 WPS `DISPIMG`（`xl/cellimages.xml`）与 Excel 365 单元格图（`xl/richData/`）。
-   - 必须使用 `zipfile + lxml` 手术级直改目标 XML，验收时不仅数图总数，还须逐张校验 `单元格 ↔ 关系 ID ↔ xl/media/*` 归属一致。
-   - 首版默认不改公共 `styles.xml`、列宽与行高（防触发 65,490 样式上限或拉歪浮动图锚点），先在报告中标出溢出风险坐标。
+   - 严禁模式 A 用 `openpyxl` load→save 覆盖回存——会清空 WPS `DISPIMG`（`xl/cellimages.xml`）与 Excel 365 单元格图（`xl/richData/` + `xl/metadata.xml` + `vm="..."`）。
+   - `apply` 走 `zipfile + lxml` 手术级直改并解耦追加 `sharedStrings`，写后逐张校验 `DISPIMG`、`richData`（支持多 `metadataTypes`）、`xl/media/*` SHA-256 与公式 100% 一致。
+   - 默认不改公共 `styles.xml`、列宽与行高，并在返回 JSON 中通过 `overflow_warnings` 报告译文视觉宽度超原文 `1.6×` 的单元格坐标。
 
-## 二、Word（`.docx`）
+## 二、Word（`.docx`，`adapter_docx.py`）
 
-- Python 标准库 `ElementTree` 重写 XML 会丢失仅在 `mc:Ignorable` 中引用的命名空间声明，原位写回仅在 `lxml` 可用时启用。
-- **Run 合并红线**：内存可合并同段碎片以理解完整句意，写回必须保留原始节点及超链接、书签、修订、域代码（`<w:instrText>`）、批注范围边界；禁止“标签匹配失败就粗暴塞回主样式 Run”。
-- 分阶段推进：Phase 1 优先打通基础结构探查与文本清单；Phase 2 覆盖普通正文与基础表格回填；Phase 3 渐进加入多样式、页眉页脚、嵌套表、文本框（`mc:AlternateContent` Choice+Fallback 同步）与脚注。
+- **强制 `lxml` 写回**：标准库 `ElementTree` 会丢失仅在 `mc:Ignorable` 中引用的命名空间声明；`extract` 保持 100% 标准库，`apply` 缺失 `lxml` 时直接拒写。
+- **结构与 Run 合并红线**：正文、任意深度嵌套表格、`word/header*.xml`、`word/footer*.xml` 与可选文本框（`--include-textbox`，`mc:AlternateContent` 严格只抽 `<mc:Choice>` 防双写，写回同步回填 `<mc:Fallback>`）均按屏障安全分段；合并被 `w:proofErr`/`w:rsidR` 打碎的等价 Run，跨样式/超链接/书签/修订用 `<r id="1">...</r>` 标记，严格跳过 `<w:instrText>`/`<w:fldChar>` 域与 `<w:del>`。
+- **失败原段保留**：多样式 `<r id>` 或 `<x id>` 归属校验失败时严禁粗暴塞回主样式 Run，保留原段不动并写入 `skipped` 清单；写后自动强验 XML、域代码、超链接、书签、`word/media/*` 与 `mc:Ignorable`，可选 `--verify-libreoffice` 用隔离 Profile 转 PDF 验真。
+- **已知 P2 边界**：含 `<r id>` 的多样式段落若译文含未转义裸 `&` 或 `<`（如 `Q&T`），会被 XML 校验拦截并安全跳过保留原文，需写作 `&amp;` / `&lt;`。
 
-## 三、PDF（数字排版 / 扫描件 / 工程图）
+## 三、PDF（`adapter_pdf.py`）
 
-- **大文件只切翻译任务，不物理切原件**：跨页复制切片会导致指向区间外的内部链接、目录和书签失效并引起字体重复嵌入；应在完整原件副本上按页回填并执行 `subset_fonts()`（实测可把含中文字体样本从 14 MB 压至 60 KB）。
-- **副本试排安全闸门**：`PyMuPDF` `redact` 可能误删相交链接与边框，且 `insert_htmlbox` 返回 `(spare_height, scale)` 二元组；必须先在临时副本试排确认无溢出、无过小缩字、无遮挡才正式写入，否则保留原文并转外置对照。
-- **本机满血扩展**：复杂多栏数字 PDF 优先走本机已装的 `pdf2zh_next`（BabelDOC，独立 CLI 边界调用）；复杂扫描合并表按需走 `Docling`；避开 DeepL Document API 单文件 5 万字符起步计费坑。
-- **老格式 `.doc`/`.xls` 与 CAD `.dwg`/`.dxf`**：探查自动提示，本机已装 `LibreOffice` 时用隔离 Profile + 超时预转；`.dwg` 直翻需额外 ODA 转换器，不承诺纯 `ezdxf` 直读 DWG。
+- **大文件只切任务、不物理拆页**：跨页切分原件会毁掉内部链接、目录书签并重复嵌字；`--pages preview-risk` 自动跳过封面目录抽选正文/密表/图文各 1 页，在完整原件副本按页回填并执行 `subset_fonts()`（实测可显著压缩嵌字体积）。
+- **副本试排安全闸门**：`apply` 自动保护与链接 `rect` 或插图 `bbox` 重叠的区域；每块先在临时空白页试排 `insert_htmlbox` 校验 `spare_height >= 0`、`scale >= 0.55` 且等效字号 `>= 5.0pt`，通过才采样原底色 `redact` 回填，否则保留原文并汇总输出至 `--overflow-html`。
+- **本机满血扩展**：支持 `export-babeldoc-glossary`（导出 BabelDOC CSV，过滤危险缩写）、`run-babeldoc`（多栏数字 PDF 直翻，调用 `pdf2zh_next`）与 `parse-docling`（复杂扫描合并表解析，调用 `docling`）；扫描页在探查与抽取阶段标 `needs_ocr`。
 
-## 四、图片翻译（4 档优先级）
+## 四、图片翻译（`adapter_image.py`，4 档优先级）
 
-1. **第一优先：原图 + 外置双语对照表**（零毁图风险，本机与云电脑均立即可用）。
-2. **第二优先：工程图三件套**（① 完全零改动原图 + ② 独立编号标注图 + ③ 中外文对照图例），本机默认用 `RapidOCR` 精确定位（实测误差 1.1–4.0 px），云电脑需先验证 VLM 坐标精度再开放。
-3. **第二优先：宣传图美化重排**（`HTML + CSS + Chrome/Chromium` 2× 出图，双端共用模板；文字膨胀 >1.5× 时优先采用）。
-4. **第三优先：白底纯色区原位安全替字**（必须先排除零件轮廓与尺寸线保护区再生成 Mask；背景斜线压字区禁止硬擦；严禁使用 AI 生图模型重绘真实机械零件与尺寸标注）。
-5. **文档内嵌图保护**：同一媒体文件可能被正文和页眉共用或不同裁剪，必须按“出现位置”建单，不直接覆盖共享原图。
+1. **第一优先：原图 + 外置双语对照表**（零毁图风险，本机与云电脑立即可用）。
+2. **第二优先：工程图三件套（`render-three-piece`）**：输出 ① `01_original_untouched`（强验 SHA-256 一致）+ ② `02_annotated_numbered.png`（高对比编号气泡，自动避让锁定尺寸区，`badge_overlaps_locked == 0`）+ ③ `03_bilingual_legend.html/png`；本机默认 `RapidOCR`（`∅/Φ/φ` 归一 `Ø`），云电脑支持 `--ocr json --ocr-json`。
+3. **第二优先：宣传图美化重排（`render-poster`）**：原图 base64 原样嵌入，经 Chrome 模板出 2× 高清 PNG，不篡改主体。
+4. **第三优先：白底纯色区原位安全替字（`render-inplace`）**：仅对低方差白底、无斜线/轮廓压字（OpenCV 边界环方差 + 穿透率 + `HoughLinesP` 拦截）且不碰锁定区的框替字，强制断言 `outside_mask_max_diff == 0` 与 `locked_max_diff == 0`；阿语等 RTL 自动走 Chrome 切片贴回；拒擦区转外置图例。
+5. **已知 P2 边界**：
+   - 铭牌紧凑原框为守住 `outside_mask_max_diff == 0` 会自动缩字，较长英译在极窄框内字号偏小但完整无截断；
+   - 部分中文字体下 RapidOCR 可能将全角中点 `N·m` 识别为 `N. m`，关键工程图纸建议默认走三件套或人工复核 OCR 文本。
 
-## 五、美化排版（模式 B）
+## 五、美化排版与双语对照（`render_beautify.py`）
 
-- **前几期双端共用一套 `HTML + CSS + Chrome/Chromium` 模板**，降低维护债；打印长文档如需复杂分页再按需加载离线 `Paged.js`（监听字体/图片/分页事件完成再打印）。
-- **本机已备 `Typst`（0.15.1）**：针对百页技术手册、跨页合并表头重复与左右双语逐段齐头对照，本机可直接启用 `Typst` 秒级出稿。
-- 美化重排须附**原文覆盖清单**（页数、表数、行列数与合并关系），扫描件中无法可靠恢复结构的复杂表保留原表截图并附译文。
+- **Chrome / Typst 双引擎**：`--engine chrome` 用 `templates/industrial.html` 出精排 PDF/2× PNG；`--engine typst` 用 `templates/industrial.typ` 秒级编译多页手册（含 TOC 书签与跨页重复表头），无 `typst` 时自动回退 `chrome`。
+- **RTL BiDi 工程符号隔离**：阿语等 RTL 输出自动对含 `≥≤±Ø∅Φ`、数字公差单位（如 `≥720h`、`85 ±5 N·m`、`Ø42.0 ±0.05 mm`）及标准件号片段施加 LTR 隔离（Chrome 用 `<bdi dir="ltr">`，Typst 用 `#box(text(dir: ltr)[...])`），杜绝比较符镜像翻转或单位倒排。
+- **原文覆盖清单**：每次渲染生成 `coverage_report.json` 并强制校验 `missing_count == 0`。

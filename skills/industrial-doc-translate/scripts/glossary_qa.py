@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import json
 import re
 import sys
@@ -184,6 +185,34 @@ def extract_plain_numbers(text: str) -> list[str]:
     return [m.group(0).replace(",", "") for m in re.finditer(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?", clean)]
 
 
+def _neutralize_term_num_diffs(src_raw: str, tgt_restored: str, matched_terms: list[dict]) -> tuple[str, str]:
+    """抵消已命中官方术语自带的数值/单位差异（如 全检->100% Inspection、熏蒸木托盘->ISPM 15...），保留同句其他参数核对。"""
+    src_eff, tgt_eff = src_raw, tgt_restored
+    for term in matched_terms:
+        src_surf = term.get("matched_surface") or term.get("zh", "")
+        if not src_surf:
+            continue
+        budget = src_eff.count(src_surf)
+        if budget <= 0:
+            continue
+        sq = Counter(json.dumps(x, sort_keys=True) for x in extract_technical_quants(src_surf))
+        sn = Counter(extract_plain_numbers(src_surf))
+        variants = sorted({v for v in (term.get("en", ""), term.get("safe_short", "")) if v}, key=len, reverse=True)
+        for v in variants:
+            if budget <= 0:
+                break
+            vq = Counter(json.dumps(x, sort_keys=True) for x in extract_technical_quants(v))
+            vn = Counter(extract_plain_numbers(v))
+            if vq == sq and vn == sn:
+                continue
+            pat = (r"\b" if v[0].isalnum() else "") + re.escape(v) + (r"\b" if v[-1].isalnum() else "")
+            tgt_eff, hits = re.subn(pat, " ", tgt_eff, count=budget, flags=re.IGNORECASE)
+            if hits > 0:
+                src_eff = src_eff.replace(src_surf, " ", hits)
+                budget -= hits
+    return src_eff, tgt_eff
+
+
 def run_semantic_qa(
     src_raw: str,
     src_masked: str,
@@ -219,9 +248,10 @@ def run_semantic_qa(
         if norm_orig not in norm_tgt:
             blockers.append(f"dnt_missing({pid}): 缺失受保护编码 '{orig_val}'")
 
-    # 2. 技术参数/公差/比较符/单位顺序联合核对（拦截参数互换与 >= / <= 反转）
-    src_q = extract_technical_quants(src_raw)
-    tgt_q = extract_technical_quants(tgt_restored)
+    # 2. 技术参数/公差/比较符/单位顺序联合核对（先抵消官方术语自带数值/单位差异，仍严格拦截同句其余参数篡改与互换）
+    src_eff, tgt_eff = _neutralize_term_num_diffs(src_raw, tgt_restored, matched_terms)
+    src_q = extract_technical_quants(src_eff)
+    tgt_q = extract_technical_quants(tgt_eff)
     if src_q != tgt_q:
         # 区分顺序互换 vs 符号/数值/单位变动
         if sorted(json.dumps(x, sort_keys=True) for x in src_q) == sorted(json.dumps(x, sort_keys=True) for x in tgt_q):
@@ -229,10 +259,10 @@ def run_semantic_qa(
         else:
             blockers.append(f"tech_quant_mismatch: 数值/符号/公差/单位不一致 src={src_q} tgt={tgt_q}")
 
-    # 3. 普通数字（已归一千分位、排除中英序号）作为告警检查，防止误拦“第一->1st / 1,000->1000”
+    # 3. 普通数字（已归一千分位、排除中英序号与官方术语自带数字）作为告警检查，防止误拦“第一->1st / 1,000->1000”
     if not blockers:
-        sn = sorted(extract_plain_numbers(src_raw))
-        tn = sorted(extract_plain_numbers(tgt_restored))
+        sn = sorted(extract_plain_numbers(src_eff))
+        tn = sorted(extract_plain_numbers(tgt_eff))
         if sn != tn:
             warnings.append(f"plain_number_diff: 普通数值集合差异 src={sn} tgt={tn}")
 
@@ -286,7 +316,17 @@ def _run_self_test(pack_paths: list[Path]) -> int:
                            "1st item: length 1000 mm, material <x id=\"P1\"/>",
                            "1st item: length 1000 mm, material A356-T6", {"P1": "A356-T6"}, [], eng)
     assert q_ok["status"] == "pass", f"expected Q02 pass, got {q_ok}"
-    print("OK glossary_qa self-test passed (Q01/Q02 verified)")
+    # Q03: 官方词库自带数值/标准不得误杀，但同句其他真实公差篡改仍必须阻断
+    t_full = eng.match_terms("全检") or [{"matched_surface": "全检", "zh": "全检", "en": "100% Inspection", "safe_short": "100% Insp.", "forbidden": [], "mandatory": False}]
+    q_full_ok = run_semantic_qa("全检", "全检", "100% Inspection", "100% Inspection", {}, t_full, eng)
+    assert q_full_ok["status"] == "pass", f"expected 全检->100% Inspection pass, got {q_full_ok}"
+    t_pal = eng.match_terms("熏蒸木托盘") or [{"matched_surface": "熏蒸木托盘", "zh": "熏蒸木托盘", "en": "ISPM 15 Heat-Treated Wooden Pallet", "safe_short": "ISPM 15 Pallet", "forbidden": [], "mandatory": False}]
+    q_pal_ok = run_semantic_qa("熏蒸木托盘", "熏蒸木托盘", "ISPM 15 Heat-Treated Wooden Pallet", "ISPM 15 Heat-Treated Wooden Pallet", {}, t_pal, eng)
+    assert q_pal_ok["status"] == "pass", f"expected 熏蒸木托盘->ISPM 15 pass, got {q_pal_ok}"
+    q_full_bad = run_semantic_qa("全检，摆角 ≥28°", "全检，摆角 ≥28°", "100% Inspection, articulation angle ≤28°",
+                                 "100% Inspection, articulation angle ≤28°", {}, t_full, eng)
+    assert q_full_bad["status"] == "failed", f"expected 全检 + ≥28°->≤28° blocked, got {q_full_bad}"
+    print("OK glossary_qa self-test passed (Q01/Q02/Q03 verified)")
     return 0
 
 
