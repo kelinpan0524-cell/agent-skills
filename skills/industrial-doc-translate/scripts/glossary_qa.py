@@ -4,17 +4,13 @@
 覆盖：
   1. 多层 JSON 词库合并（本次指定 > 行业包 > L0 工业底座）与首字索引最长覆盖匹配（支持快照字典加载）；
   2. <x id="P1"/> 禁译实体掩码/还原 + XML 合法性与 <r id>/<x id> 归属绑定校验；
-  3. 严格分级语义 QA：拦截空译文、正负号变动、严格 </>/≥/≤ 反转、基准值±公差整体篡改、参数互换、
-     单位跳变、标准号/牌号损毁及未批准缩写（如 ISO 9227/ISO9227 -> NSS），并支持同句多词形术语数字抵消。
+  3. 严格分级语义 QA：先剥离 <r> 标签并还原 XML 转义（如 &lt;5 mm），统一数学负号（−/–）与符号空白，
+     拦截空标签壳译文、正负号变动、严格 </>/≥/≤ 反转、基准值±公差篡改、参数互换与标准缩窄。
 """
 from __future__ import annotations
 
-import argparse
+import argparse, hashlib, html, json, re, sys
 from collections import Counter
-import hashlib
-import json
-import re
-import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -26,11 +22,13 @@ NUM_BODY = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?"
 QUANT_RE = re.compile(
     rf"(?P<comp>>=|<=|≥|≤|≧|≦|±|\+/-|<|>)?"
     rf"(?:\s*(?P<diam>[{DIAMETER_CHARS}]))?\s*"
-    rf"(?P<sign>(?<![A-Za-z0-9.])[+\-])?(?P<num>{NUM_BODY})"
-    rf"(?:\s*(?:±|\+/-)\s*(?P<tol>\d+(?:\.\d+)?)|\s*[~\-–]\s*(?P<hi_sign>[+\-])?(?P<hi>\d+(?:\.\d+)?))?"
+    rf"(?P<sign>(?<![A-Za-z0-9.])[+\-](?=[ \t]*\d))?[ \t]*(?P<num>{NUM_BODY})"
+    rf"(?:\s*(?:±|\+/-)\s*(?P<tol>\d+(?:\.\d+)?)|\s*[~\-–]\s*(?P<hi_sign>[+\-])?[ \t]*(?P<hi>\d+(?:\.\d+)?))?"
     rf"\s*(?P<unit>{UNIT_PATTERN})?"
 )
 XML_TAG_RE = re.compile(r"</?[rx]\b[^>]*>")
+UNICODE_MINUS_TRANS = str.maketrans({"\u2212": "-", "\ufe63": "-", "\uff0d": "-"})
+LEADING_ENDASH_RE = re.compile(r"(?<![A-Za-z0-9.])[\u2013\u2014](?=[ \t]*\d)")
 ORDINAL_ZH_RE = re.compile(r"第[一二三四五六七八九十百0-9]+")
 ORDINAL_EN_RE = re.compile(r"\b\d+(?:st|nd|rd|th)\b", re.IGNORECASE)
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -49,31 +47,22 @@ class GlossaryEngine:
         self.by_first: dict[str, list[str]] = {}
         self.pack_versions: list[str] = []
 
-        loaded: list[tuple[str, dict]] = []
-        if pack_dicts is not None:
-            for idx, d in enumerate(pack_dicts):
-                loaded.append((str(d.get("pack_id", f"pack_{idx}")), d))
-        else:
-            for p in (pack_paths or []):
-                loaded.append((p.stem, json.loads(p.read_text(encoding="utf-8"))))
-
+        loaded: list[tuple[str, dict]] = (
+            [(str(d.get("pack_id", f"pack_{i}")), d) for i, d in enumerate(pack_dicts)]
+            if pack_dicts is not None
+            else [(p.stem, json.loads(p.read_text(encoding="utf-8"))) for p in (pack_paths or [])]
+        )
         for fallback_id, data in loaded:
             self.pack_versions.append(f"{data.get('pack_id', fallback_id)}@{data.get('version', '0')}")
             for rule in data.get("dnt_regex_rules", []):
                 self.dnt_rules.append((rule["id"], re.compile(rule["pattern"])))
             self.narrowing_guards.extend(data.get("narrowing_guards", []))
             for entry in data.get("entries", []):
-                canonical = entry["zh"]
-                aliases = list(entry.get("aliases", []))
+                canonical, aliases = entry["zh"], list(entry.get("aliases", []))
                 rec = {
-                    "id": entry.get("id", canonical),
-                    "zh": canonical,
-                    "aliases": aliases,
-                    "en": entry["en"],
-                    "safe_short": entry.get("safe_short", ""),
-                    "forbidden": entry.get("forbidden", []),
-                    "mandatory": bool(entry.get("mandatory", False)),
-                    "layer": data.get("layer", "L1_domain"),
+                    "id": entry.get("id", canonical), "zh": canonical, "aliases": aliases, "en": entry["en"],
+                    "safe_short": entry.get("safe_short", ""), "forbidden": entry.get("forbidden", []),
+                    "mandatory": bool(entry.get("mandatory", False)), "layer": data.get("layer", "L1_domain"),
                 }
                 self.entries_by_src[canonical] = rec
                 for alias in aliases:
@@ -117,35 +106,25 @@ class GlossaryEngine:
                             hits.append(hit)
                         elif term not in by_canon[rec["zh"]]["matched_surfaces"]:
                             by_canon[rec["zh"]]["matched_surfaces"].append(term)
-                        i += len(term)
-                        matched = True
-                        break
+                        i += len(term); matched = True; break
             if not matched:
                 i += 1
         return hits
 
     def mask_dnt(self, text: str) -> tuple[str, dict[str, str]]:
-        """对句内标准号/牌号/件号/GD&T 掩码为 <x id="P1"/>，按命中顺序防重叠。"""
-        spans: list[tuple[int, int, str]] = []
-        for _rid, pat in self.dnt_rules:
-            for m in pat.finditer(text):
-                spans.append((m.start(), m.end(), m.group(0)))
+        spans = [(m.start(), m.end(), m.group(0)) for _rid, pat in self.dnt_rules for m in pat.finditer(text)]
         spans.sort(key=lambda s: (s[0], -(s[1] - s[0])))
-        kept: list[tuple[int, int, str]] = []
-        last_end = -1
+        kept, last_end = [], -1
         for st, ed, val in spans:
             if st >= last_end:
-                kept.append((st, ed, val))
-                last_end = ed
+                kept.append((st, ed, val)); last_end = ed
         if not kept:
             return text, {}
         parts, mapping, cur = [], {}, 0
         for idx, (st, ed, val) in enumerate(kept, 1):
             pid = f"P{idx}"
-            parts.append(text[cur:st])
-            parts.append(f'<x id="{pid}"/>')
-            mapping[pid] = val
-            cur = ed
+            parts.extend((text[cur:st], f'<x id="{pid}"/>'))
+            mapping[pid] = val; cur = ed
         parts.append(text[cur:])
         return "".join(parts), mapping
 
@@ -158,7 +137,7 @@ class GlossaryEngine:
 
 def _normalize_xml_bindings(text: str) -> tuple[bool, list[tuple[str, str]]]:
     """校验 <r id="..."> 与 <x id="..."/> XML 合法性，并返回 (所属 r_id, x_id) 绑定序列。"""
-    if "<x " not in text and "<r " not in text:
+    if "<x " not in text and "<r " not in text and "</r>" not in text:
         return True, []
     try:
         root = ET.fromstring(f"<seg>{text}</seg>")
@@ -177,45 +156,54 @@ def _normalize_xml_bindings(text: str) -> tuple[bool, list[tuple[str, str]]]:
     return True, bindings
 
 
+def extract_visible_text(text: str) -> str:
+    """剥离 <r>/<x> 内联样式标签并还原 XML 转义（如 &lt;5 mm -> <5 mm），供可见文本判空与工程量核对。"""
+    if not text:
+        return ""
+    if "<r " in text or "</r>" in text or "<x " in text:
+        try:
+            root = ET.fromstring(f"<seg>{text}</seg>")
+            return "".join(root.itertext())
+        except ET.ParseError:
+            return html.unescape(XML_TAG_RE.sub("", text))
+    return text
+
+
+def _normalize_quant_text(text: str) -> str:
+    vis = extract_visible_text(text).translate(UNICODE_MINUS_TRANS)
+    vis = LEADING_ENDASH_RE.sub("-", vis)
+    return ORDINAL_ZH_RE.sub(" ", ORDINAL_EN_RE.sub(" ", vis))
+
+
 def extract_technical_quants(text: str) -> list[dict]:
-    """提取带正负号、严格/非严格比较符、直径符、基准±公差、范围或工程单位的关键技术量。"""
-    clean = ORDINAL_ZH_RE.sub(" ", ORDINAL_EN_RE.sub(" ", XML_TAG_RE.sub(" ", text)))
+    """提取带正负号（含数学负号与符号空白）、严格/非严格比较符、直径符、基准±公差、范围或工程单位的技术量。"""
+    clean = _normalize_quant_text(text)
     out = []
     for m in QUANT_RE.finditer(clean):
-        comp_raw = m.group("comp") or ""
-        diam_raw = m.group("diam") or ""
-        sign_raw = m.group("sign") or ""
-        tol = m.group("tol") or ""
-        hi = m.group("hi") or ""
-        hi_sign = m.group("hi_sign") or ""
+        comp_raw, diam_raw, sign_raw = m.group("comp") or "", m.group("diam") or "", m.group("sign") or ""
+        tol, hi, hi_sign = m.group("tol") or "", m.group("hi") or "", m.group("hi_sign") or ""
         unit = (m.group("unit") or "").replace("℃", "°C").replace("N.m", "N·m").replace("Nm", "N·m").replace("um", "μm")
         if not (comp_raw or diam_raw or sign_raw or tol or hi or unit):
             continue
-        num = sign_raw + m.group("num").replace(",", "")
         out.append({
-            "comp": COMP_MAP.get(comp_raw, comp_raw),
-            "diam": "Ø" if diam_raw else "",
-            "num": num,
-            "tol": tol,
-            "hi": (hi_sign + hi) if hi else "",
-            "unit": unit,
+            "comp": COMP_MAP.get(comp_raw, comp_raw), "diam": "Ø" if diam_raw else "",
+            "num": sign_raw + m.group("num").replace(",", ""), "tol": tol,
+            "hi": (hi_sign + hi) if hi else "", "unit": unit,
         })
     return out
 
 
 def extract_plain_numbers(text: str) -> list[str]:
-    clean = ORDINAL_ZH_RE.sub(" ", ORDINAL_EN_RE.sub(" ", XML_TAG_RE.sub(" ", text)))
+    clean = _normalize_quant_text(text)
     return [m.group(0).replace(",", "") for m in re.finditer(NUM_BODY, clean)]
 
 
 def _neutralize_term_num_diffs(src_raw: str, tgt_restored: str, matched_terms: list[dict]) -> tuple[str, str]:
-    """按同句所有命中的词形/别名统计配额，精准抵消官方术语自带数值/单位差异。"""
     src_eff, tgt_eff = src_raw, tgt_restored
     for term in matched_terms:
         surfaces = sorted(
             {s for s in ([term.get("matched_surface", ""), term.get("zh", "")] + list(term.get("matched_surfaces", [])) + list(term.get("aliases", []))) if s},
-            key=len,
-            reverse=True,
+            key=len, reverse=True,
         )
         if not surfaces:
             continue
@@ -227,8 +215,7 @@ def _neutralize_term_num_diffs(src_raw: str, tgt_restored: str, matched_terms: l
         ref_surf = src_hits[0].group(0)
         sq = Counter(json.dumps(x, sort_keys=True) for x in extract_technical_quants(ref_surf))
         sn = Counter(extract_plain_numbers(ref_surf))
-        variants = sorted({v for v in (term.get("en", ""), term.get("safe_short", "")) if v}, key=len, reverse=True)
-        for v in variants:
+        for v in sorted({v for v in (term.get("en", ""), term.get("safe_short", "")) if v}, key=len, reverse=True):
             if budget <= 0:
                 break
             vq = Counter(json.dumps(x, sort_keys=True) for x in extract_technical_quants(v))
@@ -243,25 +230,19 @@ def _neutralize_term_num_diffs(src_raw: str, tgt_restored: str, matched_terms: l
     return src_eff, tgt_eff
 
 
-def _guard_triggered(guard: dict, src_raw: str) -> bool:
+def _guard_triggered(guard: dict, src_vis: str) -> bool:
     if guard.get("source_must_match_regex"):
-        return bool(re.search(guard["source_must_match_regex"], src_raw))
+        return bool(re.search(guard["source_must_match_regex"], src_vis))
     must = guard.get("source_must_contain", "")
     if not must:
         return False
     flex = re.sub(r"\s+", r"\\s*", re.escape(must))
-    return bool(re.search(rf"(?<![A-Za-z0-9]){flex}(?![A-Za-z0-9])", src_raw))
+    return bool(re.search(rf"(?<![A-Za-z0-9]){flex}(?![A-Za-z0-9])", src_vis))
 
 
 def run_semantic_qa(
-    src_raw: str,
-    src_masked: str,
-    tgt_masked: str,
-    tgt_restored: str,
-    dnt_map: dict[str, str],
-    matched_terms: list[dict],
-    engine: GlossaryEngine,
-    target_lang: str = "en",
+    src_raw: str, src_masked: str, tgt_masked: str, tgt_restored: str,
+    dnt_map: dict[str, str], matched_terms: list[dict], engine: GlossaryEngine, target_lang: str = "en",
 ) -> dict:
     if not isinstance(tgt_masked, str) or not tgt_masked.strip() or not isinstance(tgt_restored, str) or not tgt_restored.strip():
         return {"status": "failed", "blockers": ["empty_translation: 译文为空或仅含空白字符"], "warnings": []}
@@ -283,12 +264,18 @@ def run_semantic_qa(
 
     if re.search(r"<\s*x\s+id\s*=", tgt_restored):
         blockers.append("placeholder_unrestored: 译文仍残留未还原占位符")
+
+    # P1-12: 剥离样式标签并还原占位符后，对实际可见文字再次判空（拦截 <r id="1"></r> 空壳译文）
+    src_vis, tgt_vis = extract_visible_text(src_raw), extract_visible_text(tgt_restored)
+    if src_vis.strip() and not tgt_vis.strip():
+        blockers.append("empty_translation: 剥离样式标签后译文可见内容为空")
+
     for pid, orig_val in dnt_map.items():
-        if re.sub(f"[{DIAMETER_CHARS}]", "Ø", orig_val) not in re.sub(f"[{DIAMETER_CHARS}]", "Ø", tgt_restored):
+        if re.sub(f"[{DIAMETER_CHARS}]", "Ø", orig_val) not in re.sub(f"[{DIAMETER_CHARS}]", "Ø", tgt_vis):
             blockers.append(f"dnt_missing({pid}): 缺失受保护编码 '{orig_val}'")
 
-    # 2. 技术参数/正负号/公差/比较符/单位顺序联合核对
-    src_eff, tgt_eff = _neutralize_term_num_diffs(src_raw, tgt_restored, matched_terms)
+    # 2. 技术参数/正负号/公差/比较符/单位顺序联合核对（已剥离样式标签并还原 XML 转义）
+    src_eff, tgt_eff = _neutralize_term_num_diffs(src_vis, tgt_vis, matched_terms)
     src_q, tgt_q = extract_technical_quants(src_eff), extract_technical_quants(tgt_eff)
     if src_q != tgt_q:
         if sorted(json.dumps(x, sort_keys=True) for x in src_q) == sorted(json.dumps(x, sort_keys=True) for x in tgt_q):
@@ -304,12 +291,12 @@ def run_semantic_qa(
 
     # 4. 技术标准防擅自缩小（兼容 ISO 9227 / ISO9227）
     for guard in engine.narrowing_guards:
-        if _guard_triggered(guard, src_raw) and not any(tok in src_raw for tok in guard.get("source_must_not_contain_any", [])):
-            if re.search(guard["target_forbidden_regex"], tgt_restored):
+        if _guard_triggered(guard, src_vis) and not any(tok in src_vis for tok in guard.get("source_must_not_contain_any", [])):
+            if re.search(guard["target_forbidden_regex"], tgt_vis):
                 blockers.append(f"standard_narrowed({guard['id']}): {guard['reason']}")
 
     # 5. 术语遵循与禁用词检查
-    low_tgt = tgt_restored.lower()
+    low_tgt = tgt_vis.lower()
     for term in matched_terms:
         for bad in term.get("forbidden", []):
             if bad and re.search(rf"(?<![A-Za-z0-9]){re.escape(bad.lower())}(?![A-Za-z0-9])", low_tgt):
@@ -320,7 +307,7 @@ def run_semantic_qa(
             (blockers if term.get("mandatory") else warnings).append(("mandatory_" + msg) if term.get("mandatory") else msg)
 
     # 6. 目标为非中文时检测残余汉字
-    if not target_lang.lower().startswith("zh") and CJK_RE.search(tgt_restored):
+    if not target_lang.lower().startswith("zh") and CJK_RE.search(tgt_vis):
         warnings.append("residual_cjk: 译文含残余中文字符，请核对是否漏翻")
 
     return {"status": "failed" if blockers else ("warn" if warnings else "pass"), "blockers": blockers, "warnings": warnings}
@@ -328,25 +315,34 @@ def run_semantic_qa(
 
 def _run_self_test(pack_paths: list[Path]) -> int:
     eng = GlossaryEngine(pack_paths)
-    # Q01: 互换、反转、缩窄、错绑、负号、严格比较符、基准±公差篡改、空译文
-    assert run_semantic_qa("A 10 mm，B 20 mm", "A 10 mm，B 20 mm", "A 20 mm, B 10 mm", "A 20 mm, B 10 mm", {}, [], eng)["status"] == "failed"
-    assert run_semantic_qa("厚度 ≥5 mm", "厚度 ≥5 mm", "Thickness ≤5 mm", "Thickness ≤5 mm", {}, [], eng)["status"] == "failed"
-    assert run_semantic_qa("厚度 <5 mm", "厚度 <5 mm", "Thickness >5 mm", "Thickness >5 mm", {}, [], eng)["status"] == "failed"
-    assert run_semantic_qa("温度 -40 °C", "温度 -40 °C", "Temperature 40 °C", "Temperature 40 °C", {}, [], eng)["status"] == "failed"
-    assert run_semantic_qa("扭矩 85 ±5 N·m", "扭矩 85 ±5 N·m", "Torque 58 ±5 N·m", "Torque 58 ±5 N·m", {}, [], eng)["status"] == "failed"
-    assert run_semantic_qa("警示", "警示", "   ", "   ", {}, [], eng)["status"] == "failed"
-    assert run_semantic_qa("A", '<r id="1"><x id="P1"/></r><x id="P2"/>', '<r id="1"><x id="P2"/></r><x id="P1"/>', "A", {}, [], eng)["status"] == "failed"
-    # P1-10: 中文紧邻材料牌号/标准号掩码与 ISO9227 无空格缩窄拦截
+    # Q01 + P1-09 + P1-12（含 Word <r> XML 转义、数学负号 −、负号空白 - 40 °C、空样式壳 <r id="1"></r>）
+    for s_raw, s_m, t_m, t_r in (
+        ("A 10 mm，B 20 mm", "A 10 mm，B 20 mm", "A 20 mm, B 10 mm", "A 20 mm, B 10 mm"),
+        ("厚度 ≥5 mm", "厚度 ≥5 mm", "Thickness ≤5 mm", "Thickness ≤5 mm"),
+        ("厚度 <5 mm", "厚度 <5 mm", "Thickness >5 mm", "Thickness >5 mm"),
+        ('厚度 <r id="1">&lt;5 mm</r>', '厚度 <r id="1">&lt;5 mm</r>', 'Thickness <r id="1">&gt;5 mm</r>', 'Thickness <r id="1">&gt;5 mm</r>'),
+        ("温度 -40 °C", "温度 -40 °C", "Temperature 40 °C", "Temperature 40 °C"),
+        ("温度 \u221240 °C", "温度 \u221240 °C", "Temperature 40 °C", "Temperature 40 °C"),
+        ("温度 - 40 °C", "温度 - 40 °C", "Temperature 40 °C", "Temperature 40 °C"),
+        ("扭矩 85 ±5 N·m", "扭矩 85 ±5 N·m", "Torque 58 ±5 N·m", "Torque 58 ±5 N·m"),
+        ("警示", "警示", "   ", "   "),
+        ('注意事项<r id="1">危险</r>', '注意事项<r id="1">危险</r>', '<r id="1"></r>', '<r id="1"></r>'),
+        ("A", '<r id="1"><x id="P1"/></r><x id="P2"/>', '<r id="1"><x id="P2"/></r><x id="P1"/>', "A"),
+    ):
+        res = run_semantic_qa(s_raw, s_m, t_m, t_r, {}, [], eng)
+        assert res["status"] == "failed", f"Expected blocker for {s_raw!r} -> {t_r!r}, got {res}"
+    # 正向通过：数学负号/带空白负号正确译为 -40 °C、Word XML 转义正确保留 <5 mm
+    assert run_semantic_qa("温度 \u221240 °C", "温度 \u221240 °C", "Temp -40 °C", "Temp -40 °C", {}, [], eng)["status"] == "pass"
+    assert run_semantic_qa("温度 - 40 °C", "温度 - 40 °C", "Temp -40 °C", "Temp -40 °C", {}, [], eng)["status"] == "pass"
+    assert run_semantic_qa('厚度 <r id="1">&lt;5 mm</r>', '厚度 <r id="1">&lt;5 mm</r>',
+                           'Thickness <r id="1">&lt;5 mm</r>', 'Thickness <r id="1">&lt;5 mm</r>', {}, [], eng)["status"] == "pass"
+    # P1-10 + P1-11 + Q02/Q03
     if eng.dnt_rules:
         m_epdm, d_epdm = eng.mask_dnt("选用EPDM材料")
-        assert "EPDM" in d_epdm.values() and "<x id=" in m_epdm, f"EPDM adjacent CJK not masked: {m_epdm} {d_epdm}"
-        assert run_semantic_qa("选用EPDM材料", m_epdm, "Use NBR rubber", "Use NBR rubber", d_epdm, [], eng)["status"] == "failed"
+        assert "EPDM" in d_epdm.values() and run_semantic_qa("选用EPDM材料", m_epdm, "Use NBR rubber", "Use NBR rubber", d_epdm, [], eng)["status"] == "failed"
         m_iso, d_iso = eng.mask_dnt("按ISO9227试验")
-        assert "ISO9227" in d_iso.values(), f"ISO9227 adjacent CJK not masked: {d_iso}"
-        assert run_semantic_qa("按ISO9227试验", m_iso, f"NSS per {m_iso}", "NSS per ISO9227", d_iso, [], eng)["status"] == "failed"
-    # P1-11: 不同 extra_terms 必须产生不同 version_tag
+        assert "ISO9227" in d_iso.values() and run_semantic_qa("按ISO9227试验", m_iso, f"NSS per {m_iso}", "NSS per ISO9227", d_iso, [], eng)["status"] == "failed"
     assert GlossaryEngine(pack_paths, {"发黑": "Black"}).version_tag != GlossaryEngine(pack_paths, {"发黑": "Black Oxide"}).version_tag
-    # Q02/Q03 & P2 同句同术语含别名
     assert run_semantic_qa("第一项：长度 1,000 mm，材质 A356-T6", '第一项：长度 1,000 mm，材质 <x id="P1"/>',
                            '1st item: length 1000 mm, material <x id="P1"/>', '1st item: length 1000 mm, material A356-T6',
                            {"P1": "A356-T6"}, [], eng)["status"] == "pass"
@@ -358,7 +354,7 @@ def _run_self_test(pack_paths: list[Path]) -> int:
                            "100% Inspection and 100% Inspection", {}, t_full, eng)["status"] == "pass"
     assert run_semantic_qa("全检，摆角 ≥28°", "全检，摆角 ≥28°", "100% Inspection, angle ≤28°",
                            "100% Inspection, angle ≤28°", {}, t_full, eng)["status"] == "failed"
-    print("OK glossary_qa self-test passed (Q01/Q02/Q03/P1-09..12 verified)")
+    print("OK glossary_qa self-test passed (Q01/Q02/Q03/P1-09..12 R2 verified)")
     return 0
 
 
@@ -368,10 +364,7 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     packs = [Path(p) for p in args.packs.split(",") if p.strip()]
-    if args.self_test:
-        return _run_self_test(packs)
-    ap.print_help()
-    return 0
+    return _run_self_test(packs) if args.self_test else (ap.print_help() or 0)
 
 
 if __name__ == "__main__":

@@ -184,6 +184,7 @@ def extract_docx(
     conn = mf.open_db(db_path, init=True)
     mf.assert_single_source(conn, fhash, str(docx_path))
     mf.store_glossary_snapshot(conn, pack_paths, extra_terms)
+    mf.invalidate_on_glossary_change(conn, engine.version_tag)
     node_map, seen_locs = {}, set()
     stats = {"extracted": 0, "translatable": 0, "preserved_locked": 0, "textbox_items": 0, "styled_items": 0}
     with zipfile.ZipFile(docx_path, "r") as zf:
@@ -215,7 +216,7 @@ def extract_docx(
                         "tgt_masked=CASE WHEN items.cache_key=excluded.cache_key AND items.translatable=excluded.translatable AND items.status='done' THEN items.tgt_masked ELSE NULL END,"
                         "tgt_text=CASE WHEN items.cache_key=excluded.cache_key AND items.translatable=excluded.translatable AND items.status='done' THEN items.tgt_text ELSE NULL END,"
                         "qa_json=CASE WHEN items.cache_key=excluded.cache_key AND items.translatable=excluded.translatable AND items.status='done' THEN items.qa_json ELSE '{}' END,"
-                        "attempt_no=CASE WHEN items.cache_key=excluded.cache_key AND items.translatable=excluded.translatable AND items.status='done' THEN items.attempt_no ELSE 0 END,"
+                        "active_batch_id=CASE WHEN items.cache_key=excluded.cache_key AND items.translatable=excluded.translatable AND items.status='done' THEN items.active_batch_id ELSE '' END,"
                         "status=CASE WHEN items.cache_key=excluded.cache_key AND items.translatable=excluded.translatable AND items.status='done' THEN 'done' ELSE excluded.status END,"
                         "updated_at=excluded.updated_at",
                         (f"{docx_path.name}#{loc}", str(docx_path), fhash, loc, hctx, role, src_text, src_masked,
@@ -242,8 +243,10 @@ def _set_group_text(t_nodes: list, text: str) -> None:
 
 def _apply_subseg(p_el, sub: dict, tgt_text: str, src_masked: str, tgt_masked: str, etree) -> tuple[bool, str]:
     groups, tagged_ids = sub["groups"], sub["tagged_ids"]
+    orig_vis = "".join(g["text"] for g in groups).strip()
     if not tagged_ids:
         if "<r " in tgt_text or "</r>" in tgt_text: return False, "unexpected_r_tag_in_plain_paragraph"
+        if orig_vis and not tgt_text.strip(): return False, "empty_visible_translation"
         _set_group_text(groups[0]["t_nodes"], tgt_text)
         return True, ""
     s_ok, s_bind = gqa._normalize_xml_bindings(src_masked)
@@ -251,6 +254,7 @@ def _apply_subseg(p_el, sub: dict, tgt_text: str, src_masked: str, tgt_masked: s
     if not t_ok or (s_ok and sorted(s_bind) != sorted(t_bind)): return False, "r_x_binding_validation_failed"
     try: seg_root = ET.fromstring(f"<seg>{tgt_text}</seg>")
     except ET.ParseError: return False, "tgt_r_tag_xml_malformed"
+    if orig_vis and not "".join(seg_root.itertext()).strip(): return False, "empty_visible_translation"
     children = list(seg_root)
     if any(ch.tag != "r" or len(ch) > 0 for ch in children): return False, "unexpected_or_nested_tag_in_tgt"
     got_ids = [ch.attrib.get("id", "") for ch in children]
@@ -282,8 +286,10 @@ def _apply_subseg(p_el, sub: dict, tgt_text: str, src_masked: str, tgt_masked: s
         parent.insert(list(parent).index(anchor) + (0 if before else 1), nr)
     return True, ""
 
-def _sync_fallbacks(root, applied_choice: dict, etree) -> tuple[int, list[dict]]:
-    """严格 1-to-1 分段序号同步 Choice→Fallback，绝不合并覆盖清空保护件号；结构不匹配保留原 Fallback 并告警。"""
+_norm_ws = lambda s: re.sub(r"\s+", " ", s).strip()
+
+def _sync_fallbacks(root, applied_choice: dict, choice_orig_texts: dict, etree) -> tuple[int, list[dict]]:
+    """严格 1-to-1 核对全文本框每段原文与保护编码位置一致后再同步 Choice→Fallback；任一段错位即整框保留并告警。"""
     synced, warnings = 0, []
     for ac in (el for el in root.iter() if _local(el.tag) == "AlternateContent"):
         ch_el = next((c for c in ac if _local(c.tag) == "Choice"), None)
@@ -295,14 +301,21 @@ def _sync_fallbacks(root, applied_choice: dict, etree) -> tuple[int, list[dict]]
         if len(ch_ps) != len(fb_ps):
             warnings.append({"reason": "fallback_paragraph_count_mismatch", "choice_ps": len(ch_ps), "fallback_ps": len(fb_ps)})
             continue
-        fb_fld = [0]
-        for cp, fp in zip(ch_ps, fb_ps):
+        fb_fld, fb_subs_all, mismatch = [0], [], None
+        for idx, (cp, fp) in enumerate(zip(ch_ps, fb_ps), 1):
             fb_subs = _analyze_paragraph(fp, fb_fld)
+            fb_subs_all.append(fb_subs)
+            ch_orig = choice_orig_texts.get(cp, [])
+            fb_orig = [_norm_ws("".join(g["text"] for g in s["groups"])) for s in fb_subs]
+            if ch_orig != fb_orig:
+                mismatch = {"reason": "fallback_content_mismatch", "paragraph_index": idx, "choice_orig": ch_orig, "fallback_orig": fb_orig}
+                break
+        if mismatch is not None:
+            warnings.append(mismatch)
+            continue
+        for cp, fp, fb_subs in zip(ch_ps, fb_ps, fb_subs_all):
             info = applied_choice.get(cp)
             if not info: continue
-            if len(fb_subs) != info["total_subs"]:
-                warnings.append({"reason": "fallback_subseg_count_mismatch", "choice_subs": info["total_subs"], "fallback_subs": len(fb_subs)})
-                continue
             ok_all = True
             for s_i, entry in info["by_idx"].items():
                 fb_sub = fb_subs[s_i - 1]
@@ -310,7 +323,9 @@ def _sync_fallbacks(root, applied_choice: dict, etree) -> tuple[int, list[dict]]
                     ok, rsn = _apply_subseg(fp, fb_sub, *entry, etree)
                     if not ok: ok_all = False; warnings.append({"reason": f"fallback_apply_failed:{rsn}", "subseg": s_i})
                 else:
-                    _set_group_text(fb_sub["groups"][0]["t_nodes"], _strip_tags(entry[0]))
+                    vis = _strip_tags(entry[0])
+                    if not vis.strip(): ok_all = False; warnings.append({"reason": "fallback_empty_translation", "subseg": s_i})
+                    else: _set_group_text(fb_sub["groups"][0]["t_nodes"], vis)
             if ok_all: synced += 1
     return synced, warnings
 
@@ -367,9 +382,11 @@ def apply_docx(docx_path: Path, db_path: Path, out_path: Path, verify_libreoffic
     try:
         with zipfile.ZipFile(docx_path, "r") as zin:
             for part in _target_parts(set(zin.namelist())):
-                root, changed, choice_ps, fld_states = etree.fromstring(zin.read(part)), False, {}, {}
+                root, changed, choice_ps, choice_orig, fld_states = etree.fromstring(zin.read(part)), False, {}, {}, {}
                 for p_loc, _h, _r, p_el, is_txbx, story_id in _iter_part_paragraphs(root, Path(part).stem, inc_txbx):
                     subsegs = _analyze_paragraph(p_el, fld_states.setdefault(story_id, [0]))
+                    if is_txbx:
+                        choice_orig[p_el] = [_norm_ws("".join(g["text"] for g in s["groups"])) for s in subsegs]
                     p_by_idx: dict[int, tuple[str, str, str]] = {}
                     for s_i, sub in enumerate(subsegs, 1):
                         loc = f"{p_loc}/s{s_i}" if len(subsegs) > 1 else p_loc
@@ -382,7 +399,7 @@ def apply_docx(docx_path: Path, db_path: Path, out_path: Path, verify_libreoffic
                     if is_txbx and p_by_idx:
                         choice_ps[p_el] = {"total_subs": len(subsegs), "by_idx": p_by_idx}
                 if inc_txbx and choice_ps:
-                    s_cnt, s_warn = _sync_fallbacks(root, choice_ps, etree)
+                    s_cnt, s_warn = _sync_fallbacks(root, choice_ps, choice_orig, etree)
                     fb_synced += s_cnt; fb_warnings.extend(s_warn)
                 if changed: modified[part] = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
             with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zout:

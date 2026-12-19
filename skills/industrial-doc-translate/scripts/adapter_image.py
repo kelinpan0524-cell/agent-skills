@@ -149,6 +149,7 @@ def extract_image(image_path: Path, db_path: Path, pack_paths: list[Path], targe
     try:
         mf.assert_single_source(conn, fhash, str(image_path))
         mf.store_glossary_snapshot(conn, pack_paths, extra_terms)
+        mf.invalidate_on_glossary_change(conn, engine.version_tag)
     except Exception:
         conn.close(); raise
     raw_boxes, img_arr, img_size = _run_ocr(image_path, ocr_mode, ocr_json), None, [0, 0]
@@ -190,7 +191,7 @@ def extract_image(image_path: Path, db_path: Path, pack_paths: list[Path], targe
             "tgt_masked=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.tgt_masked ELSE NULL END,"
             "tgt_text=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.tgt_text ELSE NULL END,"
             "qa_json=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.qa_json ELSE '{}' END,"
-            "attempt_no=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.attempt_no ELSE 0 END,"
+            "active_batch_id=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.active_batch_id ELSE '' END,"
             "status=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN 'done' ELSE excluded.status END,updated_at=excluded.updated_at",
             (item_id, str(image_path), fhash, locator, "image_callout", role, norm_text, src_masked,
              json.dumps(dnt_map, ensure_ascii=False), json.dumps(matched, ensure_ascii=False), trans, reason, ckey, "pending" if trans else "preserved", ts),
@@ -219,13 +220,19 @@ def _load_image_items(db_path: Path, image_path: Path) -> tuple[dict, list[dict]
 def _chrome_screenshot(html_path: Path, png_path: Path, width: int, height: int, scale: int = 2) -> bool:
     chrome = pr.find_chrome()
     if not chrome: return False
-    with _atomic_path(png_path) as tmp_p:
+    png_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{png_path.stem}_", suffix=".png", dir=str(png_path.parent))
+    os.close(fd); tmp_p = Path(tmp)
+    try:
         res = subprocess.run([chrome, "--headless=new", "--disable-gpu", "--no-sandbox", "--hide-scrollbars",
                               f"--force-device-scale-factor={scale}", f"--window-size={width},{height}",
                               "--virtual-time-budget=2500", f"--screenshot={tmp_p}", html_path.resolve().as_uri()],
                              capture_output=True, text=True, timeout=45)
-        if res.returncode != 0: tmp_p.unlink(missing_ok=True)
-    return png_path.exists() and png_path.stat().st_size > 0
+        if res.returncode == 0 and tmp_p.exists() and tmp_p.stat().st_size > 0:
+            os.replace(tmp_p, png_path); return True
+        tmp_p.unlink(missing_ok=True); return False
+    except Exception:
+        tmp_p.unlink(missing_ok=True); return False
 
 def _write_legend_html(out_html: Path, title: str, target_lang: str, entries: list[dict], locked_items: list[dict]) -> int:
     trs, failed_cnt = [], 0

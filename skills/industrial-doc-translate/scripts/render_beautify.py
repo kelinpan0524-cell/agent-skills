@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """
 模式 B 美化排版与双语对照统一渲染引擎（100% Python 标准库底座，Chrome/Typst 双引擎，支持 zh/en/de/es/ru 五语种全 LTR）：
-  - 支持从 SQLite manifest.py 任务库（按 file_hash 与 DELIVERABLE_STATUSES 白名单）或 Docling Markdown/JSON 读取全量条目；
-  - --engine chrome（双端默认）：基于 templates/industrial.html 经 Chrome/Chromium Headless 出精排 PDF + 2× 预览 PNG；
-  - --engine typst（本机增强）：基于 templates/industrial.typ 秒级生成带目录书签与跨页重复表头的工业手册 PDF（无 typst 自动回退 chrome）；
-  - 严禁放行 QA 失败候选译文（failed 项保原文并标红 [QA FAILED]），必输出 coverage_report.json 强断言 missing_count == 0。
+  - SQLite 与 Docling JSON 共用同一套 DELIVERABLE_STATUSES 白名单，failed 项严禁放行错译（统一保原文 + 红标 [QA FAILED]）；
+  - --engine chrome（双端默认）与 --engine typst（本机增强，缺 typst 回退 chrome），严格校核进程返回码=0 且临时文件非空才替换交付；
+  - 必输出 coverage_report.json 强断言 missing_count == 0，主 PDF 渲染失败直接抛错。
 """
 from __future__ import annotations
 
-import argparse, contextlib, html, json, os, re, shutil, subprocess, sys, tempfile
+import argparse, html, json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -29,17 +28,30 @@ def find_typst() -> str | None:
     return None
 
 
-@contextlib.contextmanager
-def _atomic_path(dst: Path):
+def _atomic_write_text(dst: Path, content: str) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{dst.stem}_", suffix=dst.suffix or ".tmp", dir=str(dst.parent))
+    p = Path(tmp)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f: f.write(content)
+        os.replace(p, dst)
+    except Exception:
+        p.unlink(missing_ok=True); raise
+
+
+def _run_cmd_atomic(cmd_builder, dst: Path, timeout: int = 60) -> tuple[bool, str]:
+    """先向全新临时文件渲染；仅当 returncode==0 且临时文件存在非空时才 os.replace 并返回 True。"""
     dst.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{dst.stem}_", suffix=dst.suffix or ".tmp", dir=str(dst.parent))
     os.close(fd); p = Path(tmp)
     try:
-        yield p
-        if p.exists() and p.stat().st_size > 0: os.replace(p, dst)
-        else: p.unlink(missing_ok=True)
-    except Exception:
-        p.unlink(missing_ok=True); raise
+        res = subprocess.run(cmd_builder(p), capture_output=True, text=True, timeout=timeout)
+        if res.returncode == 0 and p.exists() and p.stat().st_size > 0:
+            os.replace(p, dst); return True, ""
+        err = (res.stderr or res.stdout or f"exit_code={res.returncode}").strip()
+        p.unlink(missing_ok=True); return False, err
+    except Exception as exc:
+        p.unlink(missing_ok=True); return False, str(exc)
 
 
 def _section_of_locator(locator: str, header_ctx: str) -> str:
@@ -55,6 +67,17 @@ def _make_item(idx: int, item_id: str, sec: str, loc: str, ctx: str, src: str, t
             "src_text": src, "tgt_text": tgt, "status": st, "cov_kind": cov, "note": note}
 
 
+def _resolve_status(src: str, raw_tgt, st: str, translatable: int = 1, qa_note: str = "", preserve_reason: str = "") -> tuple[str, str, str, str]:
+    """SQLite 与 Docling JSON 共用的状态白名单解析器（P1-14）：绝不放行 failed 或非白名单错误候选译文。"""
+    if translatable == 0 or st == "preserved":
+        return src, "preserved", "preserved", (preserve_reason or qa_note or "locked")
+    if st == "failed":
+        return f"[QA FAILED] {src}", "failed", "failed", f"QA FAILED: {qa_note or 'blocked_by_qa'}"
+    if st in mf.DELIVERABLE_STATUSES and raw_tgt is not None and str(raw_tgt).strip():
+        return str(raw_tgt), st, "translated", qa_note
+    return src, st, "fallback_untranslated", (qa_note or f"pending:{st}")
+
+
 def _load_from_sqlite(db_path: Path) -> tuple[dict, list[dict]]:
     conn = mf.open_db(db_path)
     meta = mf.get_meta(conn); fhash = meta.get("source_sha256", "")
@@ -63,49 +86,54 @@ def _load_from_sqlite(db_path: Path) -> tuple[dict, list[dict]]:
     conn.close()
     lang, items = meta.get("target_lang", "en"), []
     for idx, r in enumerate(rows, 1):
-        qa, src, st = json.loads(r["qa_json"] or "{}"), r["src_text"], r["status"]
-        if int(r["translatable"]) == 0:
-            tgt, cov, note = src, "preserved", (r["preserve_reason"] or "locked")
-        elif st in mf.DELIVERABLE_STATUSES and r["tgt_text"] is not None and str(r["tgt_text"]).strip():
-            tgt, cov, note = str(r["tgt_text"]), "translated", "; ".join(qa.get("blockers", []) + qa.get("warnings", []))
-        elif st == "failed":
-            blk = "; ".join(qa.get("blockers", [])) or "blocked_by_qa"
-            tgt, cov, note = f"[QA FAILED] {src}", "failed", f"QA FAILED: {blk}"
-        else:
-            tgt, cov, note = src, "fallback_untranslated", f"pending:{st}"
+        qa = json.loads(r["qa_json"] or "{}")
+        qa_note = "; ".join(qa.get("blockers", []) + qa.get("warnings", []))
+        tgt, st, cov, note = _resolve_status(r["src_text"], r["tgt_text"], r["status"], int(r["translatable"]), qa_note, r["preserve_reason"] or "")
         items.append(_make_item(idx, r["item_id"], _section_of_locator(r["locator"], r["header_context"]),
-                                r["locator"], r["header_context"], src, tgt, st, cov, note))
+                                r["locator"], r["header_context"], r["src_text"], tgt, st, cov, note))
     src_file = meta.get("source_file", str(db_path))
     return {"source_kind": "sqlite", "source_file": src_file, "source_name": Path(src_file).name,
             "target_lang": lang, "glossary_version": meta.get("glossary_version", "none")}, items
+
+
+def _resolve_docling_entry(entry: dict, src: str) -> tuple[str, str, str, str]:
+    raw_tgt = entry.get("tgt_text")
+    has_st = "status" in entry and entry["status"] is not None and str(entry["status"]).strip() != ""
+    if has_st:
+        st = str(entry["status"]).strip()
+    else:
+        st = "done" if (raw_tgt is not None and str(raw_tgt).strip() and str(raw_tgt) != src) else "preserved"
+    translatable = int(entry.get("translatable", 0 if st == "preserved" else 1))
+    qa = entry.get("qa") if isinstance(entry.get("qa"), dict) else {}
+    qa_note = str(entry.get("note", "")).strip() or "; ".join(qa.get("blockers", []) + qa.get("warnings", []))
+    return _resolve_status(src, raw_tgt, st, translatable, qa_note, str(entry.get("preserve_reason", "")))
 
 
 def _load_from_docling_json(path: Path, target_lang: str = "en") -> tuple[dict, list[dict]]:
     raw, items, idx = json.loads(path.read_text(encoding="utf-8")), [], 0
     if isinstance(raw, dict) and isinstance(raw.get("items"), list):
         for it in raw["items"]:
-            idx += 1; src, st = str(it.get("src_text", it.get("text", ""))), str(it.get("status", "done"))
-            if st == "failed": tgt, cov = f"[QA FAILED] {src}", "failed"
-            elif st == "preserved": tgt, cov = src, "preserved"
-            else:
-                tgt = str(it.get("tgt_text", src)); cov = "translated" if tgt != src else "preserved"
+            idx += 1
+            src = str(it.get("src_text", it.get("text", "")))
+            tgt, st, cov, note = _resolve_docling_entry(it, src)
             items.append(_make_item(idx, str(it.get("item_id", f"j{idx:04d}")), str(it.get("section", "Content")),
                                     str(it.get("locator", f"item#{idx}")), str(it.get("header_context", "")),
-                                    src, tgt, st, cov, str(it.get("note", ""))))
+                                    src, tgt, st, cov, note))
     else:
         for ti, t in enumerate(raw.get("texts", []), 1):
-            txt = str(t.get("text", "")).strip()
-            if not txt: continue
-            idx += 1; tgt, sec = str(t.get("tgt_text", txt)), str(t.get("label", "Body"))
-            items.append(_make_item(idx, f"docling_t{ti:04d}", sec, f"text#{ti}", sec, txt, tgt,
-                                    "done" if tgt != txt else "preserved", "translated" if tgt != txt else "preserved", ""))
+            src = str(t.get("text", "")).strip()
+            if not src: continue
+            idx += 1; sec = str(t.get("label", "Body"))
+            tgt, st, cov, note = _resolve_docling_entry(t, src)
+            items.append(_make_item(idx, f"docling_t{ti:04d}", sec, f"text#{ti}", sec, src, tgt, st, cov, note))
         for tbi, tbl in enumerate(raw.get("tables", []), 1):
             for ci, cell in enumerate(tbl.get("data", {}).get("table_cells", []) or tbl.get("cells", []), 1):
-                txt = str(cell.get("text", "")).strip()
-                if not txt: continue
-                idx += 1; tgt = str(cell.get("tgt_text", txt))
+                src = str(cell.get("text", "")).strip()
+                if not src: continue
+                idx += 1
+                tgt, st, cov, note = _resolve_docling_entry(cell, src)
                 items.append(_make_item(idx, f"docling_tbl{tbi}_c{ci:04d}", f"Table {tbi}", f"tbl{tbi}!c{ci}", f"Table {tbi}",
-                                        txt, tgt, "done" if tgt != txt else "preserved", "translated" if tgt != txt else "preserved", ""))
+                                        src, tgt, st, cov, note))
     return {"source_kind": "docling_json", "source_file": str(path), "source_name": path.name,
             "target_lang": target_lang, "glossary_version": "n/a"}, items
 
@@ -210,12 +238,18 @@ def _pdf_preview_png(pdf_path: Path, png_path: Path) -> bool:
         import pymupdf  # type: ignore
         doc = pymupdf.open(str(pdf_path))
         if len(doc) == 0: doc.close(); return False
+        png_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=f".{png_path.stem}_", suffix=".png", dir=str(png_path.parent))
+        os.close(fd); p = Path(tmp)
         try:
-            with _atomic_path(png_path) as tmp_p:
-                doc[0].get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False).save(str(tmp_p))
+            doc[0].get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False).save(str(p))
+            if p.exists() and p.stat().st_size > 0:
+                os.replace(p, png_path); return True
+            p.unlink(missing_ok=True); return False
+        except Exception:
+            p.unlink(missing_ok=True); return False
         finally:
             doc.close()
-        return png_path.exists() and png_path.stat().st_size > 0
     except Exception:
         return False
 
@@ -223,21 +257,21 @@ def _pdf_preview_png(pdf_path: Path, png_path: Path) -> bool:
 def _render_via_chrome(html_path: Path, pdf_path: Path, preview_png: Path, layout: str) -> tuple[bool, bool]:
     chrome = pr.find_chrome()
     if not chrome: return False, False
-    with _atomic_path(pdf_path) as tmp_pdf:
-        r_pdf = subprocess.run([chrome, "--headless=new", "--disable-gpu", "--no-sandbox", "--no-pdf-header-footer",
-                                "--virtual-time-budget=3000", f"--print-to-pdf={tmp_pdf}", html_path.resolve().as_uri()],
-                               capture_output=True, text=True, timeout=60)
-        if r_pdf.returncode != 0: tmp_pdf.unlink(missing_ok=True)
-    pdf_ok = pdf_path.exists() and pdf_path.stat().st_size > 0
+    uri = html_path.resolve().as_uri()
+    pdf_ok, _ = _run_cmd_atomic(
+        lambda tp: [chrome, "--headless=new", "--disable-gpu", "--no-sandbox", "--no-pdf-header-footer",
+                    "--virtual-time-budget=3000", f"--print-to-pdf={tp}", uri],
+        pdf_path, timeout=60,
+    )
     png_ok = _pdf_preview_png(pdf_path, preview_png) if pdf_ok else False
     if not png_ok:
         win = "1400,990" if layout == "side-by-side" else "1000,1414"
-        with _atomic_path(preview_png) as tmp_png:
-            r_png = subprocess.run([chrome, "--headless=new", "--disable-gpu", "--no-sandbox", "--hide-scrollbars",
-                                    "--force-device-scale-factor=2", f"--window-size={win}", "--virtual-time-budget=2500",
-                                    f"--screenshot={tmp_png}", html_path.resolve().as_uri()], capture_output=True, text=True, timeout=45)
-            if r_png.returncode != 0: tmp_png.unlink(missing_ok=True)
-        png_ok = preview_png.exists() and preview_png.stat().st_size > 0
+        png_ok, _ = _run_cmd_atomic(
+            lambda tp: [chrome, "--headless=new", "--disable-gpu", "--no-sandbox", "--hide-scrollbars",
+                        "--force-device-scale-factor=2", f"--window-size={win}", "--virtual-time-budget=2500",
+                        f"--screenshot={tp}", uri],
+            preview_png, timeout=45,
+        )
     return pdf_ok, png_ok
 
 
@@ -247,20 +281,16 @@ def _render_via_typst(typst_bin: str, payload: dict, pdf_path: Path, preview_png
         t = Path(td)
         (t / "doc.typ").write_text(tpl_src.read_text(encoding="utf-8"), encoding="utf-8")
         (t / "data.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        err = ""
-        with _atomic_path(pdf_path) as tmp_pdf:
-            r_pdf = subprocess.run([typst_bin, "compile", "--root", str(t), "--input", "data=data.json",
-                                    str(t / "doc.typ"), str(tmp_pdf)], capture_output=True, text=True, timeout=60)
-            if r_pdf.returncode != 0:
-                err = r_pdf.stderr.strip(); tmp_pdf.unlink(missing_ok=True)
-        if not (pdf_path.exists() and pdf_path.stat().st_size > 0):
+        pdf_ok, err = _run_cmd_atomic(
+            lambda tp: [typst_bin, "compile", "--root", str(t), "--input", "data=data.json", str(t / "doc.typ"), str(tp)],
+            pdf_path, timeout=60,
+        )
+        if not pdf_ok:
             return False, False, err
-        with _atomic_path(preview_png) as tmp_png:
-            r_png = subprocess.run([typst_bin, "compile", "--root", str(t), "--input", "data=data.json",
-                                    "--pages", "1", "--ppi", "144", str(t / "doc.typ"), str(tmp_png)],
-                                   capture_output=True, text=True, timeout=45)
-            if r_png.returncode != 0: tmp_png.unlink(missing_ok=True)
-        png_ok = preview_png.exists() and preview_png.stat().st_size > 0
+        png_ok, _ = _run_cmd_atomic(
+            lambda tp: [typst_bin, "compile", "--root", str(t), "--input", "data=data.json", "--pages", "1", "--ppi", "144", str(t / "doc.typ"), str(tp)],
+            preview_png, timeout=45,
+        )
         return True, (png_ok or _pdf_preview_png(pdf_path, preview_png)), ""
 
 
@@ -277,7 +307,9 @@ def render_beautify(
     else:
         raise RuntimeError("必须指定 --db <job.sqlite> 或 --input <docling.json|docling.md>。")
 
-    cov_out, png_out, html_target = coverage_path or (out_path.parent / "coverage_report.json"), preview_png or (out_path.parent / f"{out_path.stem}_preview.png"), out_path.with_suffix(".html")
+    cov_out = coverage_path or (out_path.parent / "coverage_report.json")
+    png_out = preview_png or (out_path.parent / f"{out_path.stem}_preview.png")
+    html_target = out_path.with_suffix(".html")
     protected_srcs = [p for p in (db_path, input_path, Path(meta["source_file"]) if meta.get("source_file") else None) if p is not None]
     for src_p in protected_srcs:
         for dst_p in (out_path, cov_out, png_out, html_target):
@@ -309,12 +341,14 @@ def render_beautify(
         html_doc, rendered_ids = _build_html_doc(meta, sections, layout, theme, doc_title, pre_cov)
         cov = _build_coverage_report(meta, items, rendered_ids)
         html_out = html_target
-        with _atomic_path(html_out) as tmp_h: tmp_h.write_text(html_doc, encoding="utf-8")
+        _atomic_write_text(html_out, html_doc)
         pdf_ok, png_ok = _render_via_chrome(html_out, out_path, png_out, layout)
 
-    with _atomic_path(cov_out) as tmp_c: tmp_c.write_text(json.dumps(cov, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_text(cov_out, json.dumps(cov, ensure_ascii=False, indent=2))
+    if not pdf_ok:
+        raise RuntimeError(f"主 PDF 渲染失败（engine={engine_used}，进程返回非零或未产出有效文件；原已有文件未被修改）")
     return {"engine_requested": engine, "engine_used": engine_used, "fallback_reason": fallback_reason or None,
-            "layout": layout, "theme": theme, "pdf": str(out_path) if pdf_ok else None,
+            "layout": layout, "theme": theme, "pdf": str(out_path),
             "html": str(html_out) if html_out else None, "preview_png": str(png_out) if png_ok else None,
             "coverage_report": str(cov_out), "coverage": cov}
 

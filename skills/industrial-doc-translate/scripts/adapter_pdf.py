@@ -155,12 +155,14 @@ def extract_pdf(
 
     conn = mf.open_db(db_path, init=True)
     mf.assert_single_source(conn, fhash, str(pdf_path))
+    mf.invalidate_on_glossary_change(conn, engine.version_tag)
     mf.store_glossary_snapshot(conn, pack_paths, extra_terms)
+    sel_json = json.dumps(selected_pages)
     mf.set_meta(conn, {
         "source_file": str(pdf_path), "source_sha256": fhash, "target_lang": target_lang,
         "glossary_version": engine.version_tag, "pack_paths": ",".join(str(p) for p in pack_paths),
         "extra_terms_json": json.dumps(extra_terms, ensure_ascii=False), "pdf_total_pages": str(total_pages),
-        "pdf_selected_pages": json.dumps(selected_pages), "needs_ocr": json.dumps(needs_ocr_pages),
+        "pdf_selected_pages": sel_json, "selected_pages_json": sel_json, "needs_ocr": json.dumps(needs_ocr_pages),
         "preview_risk_selection": json.dumps(preview_map, ensure_ascii=False),
     })
     ts = mf.now_iso()
@@ -192,7 +194,7 @@ def extract_pdf(
                 "tgt_masked=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.tgt_masked ELSE NULL END, "
                 "tgt_text=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.tgt_text ELSE NULL END, "
                 "qa_json=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.qa_json ELSE '{}' END, "
-                "attempt_no=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.attempt_no ELSE 0 END, "
+                "active_batch_id=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.active_batch_id ELSE '' END, "
                 "status=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN 'done' ELSE excluded.status END, "
                 "updated_at=excluded.updated_at",
                 (f"{pdf_path.name}#{locator}", str(pdf_path), fhash, locator, header_ctx, col_role, text, src_masked,
@@ -253,21 +255,21 @@ def _compute_safe_write_rect(pymupdf, page, orig_rect, all_blocks: list, draw_re
     return cand if not _rect_hits_any(cand, other_blocks + obstacles) else orig_rect
 
 
-def _write_overflow_html(out_path: Path, pdf_name: str, target_lang: str, records: list[dict]) -> None:
+def _write_overflow_html(out_path: Path, pdf_name: str, target_lang: str, records: list[dict], protected: list[Path] | None = None) -> None:
     trs = "".join(
         f"<tr><td class='loc'>{html.escape(r['locator'])}</td><td>P.{r['page']}</td><td>{html.escape(r['src_text'])}</td>"
         f"<td>{html.escape(r['tgt_text'])}</td><td class='rsn'>{html.escape(r['reason'])}</td></tr>"
         for r in records
     ) or "<tr><td colspan='5'>全部已译文本块均通过试排安全闸门，无溢出保留项。</td></tr>"
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(
+    mf.atomic_write_text(
+        out_path,
         "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'/><title>PDF 溢出与保护区外置双语对照表</title>"
         "<style>body{font-family:-apple-system,'PingFang SC','Noto Sans CJK SC',Arial,sans-serif;margin:20px;color:#1e293b}"
         "table{width:100%;border-collapse:collapse;table-layout:fixed}th,td{border:1px solid #cbd5e1;padding:6px 8px;font-size:12px;word-wrap:break-word;vertical-align:top}"
         "th{background:#1e293b;color:#fff;text-align:left}tr:nth-child(even){background:#f8fafc}.loc{width:12%;font-family:monospace}.rsn{width:24%;color:#b45309}</style></head><body>"
         f"<h2>PDF 溢出与保护区外置双语对照表</h2><p>原文件：{html.escape(pdf_name)} | 目标语种：{html.escape(target_lang)} | 外置保留条数：{len(records)}</p>"
         f"<table><thead><tr><th>位置</th><th>页码</th><th>原文（原件保持不动）</th><th>完整译文</th><th>安全拦截原因</th></tr></thead><tbody>{trs}</tbody></table></body></html>",
-        encoding="utf-8",
+        protected_paths=protected,
     )
 
 
@@ -280,10 +282,13 @@ def apply_pdf(pdf_path: Path, db_path: Path, out_path: Path, overflow_html: Path
     meta = mf.get_meta(conn)
     if meta.get("source_sha256") and meta["source_sha256"] != src_hash:
         conn.close(); raise RuntimeError("输入 PDF 指纹与建单时不一致，拒绝回填以防写错页！")
-    target_lang = meta.get("target_lang", "en")
+    target_lang, gl_ver = meta.get("target_lang", "en"), meta.get("glossary_version", "").strip()
+    sel_raw = meta.get("selected_pages_json") or meta.get("pdf_selected_pages") or ""
+    selected_pages_set = set(json.loads(sel_raw)) if sel_raw else None
     qmarks = ",".join("?" for _ in mf.DELIVERABLE_STATUSES)
     rows = conn.execute(
-        f"SELECT locator, header_context, src_text, tgt_text FROM items WHERE file_hash=? AND translatable=1 AND status IN ({qmarks}) ORDER BY rowid",
+        f"SELECT locator, header_context, column_role, cache_key, src_text, tgt_text FROM items "
+        f"WHERE file_hash=? AND translatable=1 AND status IN ({qmarks}) ORDER BY rowid",
         (src_hash, *mf.DELIVERABLE_STATUSES),
     ).fetchall()
     locked_rows = conn.execute("SELECT locator, header_context, src_text FROM items WHERE file_hash=? AND translatable=0 ORDER BY rowid", (src_hash,)).fetchall()
@@ -291,10 +296,11 @@ def apply_pdf(pdf_path: Path, db_path: Path, out_path: Path, overflow_html: Path
 
     by_page: dict[int, list[dict]] = {}
     for r in rows:
-        if not r["tgt_text"]:
-            continue
+        if not r["tgt_text"]: continue
+        if gl_ver and r["cache_key"] != mf.make_cache_key(r["src_text"], target_lang, r["column_role"], r["column_role"], gl_ver): continue
         ctx = json.loads(r["header_context"]) if r["header_context"].startswith("{") else {}
         p_no = int(ctx.get("page", 0)) or (int(m.group(1)) if (m := LOCATOR_RE.match(r["locator"])) else 0)
+        if selected_pages_set is not None and p_no not in selected_pages_set: continue
         if p_no > 0 and ctx.get("bbox"):
             by_page.setdefault(p_no, []).append({
                 "locator": r["locator"], "page": p_no, "bbox": ctx["bbox"], "font_size": float(ctx.get("font_size", 10.0)),
@@ -316,8 +322,7 @@ def apply_pdf(pdf_path: Path, db_path: Path, out_path: Path, overflow_html: Path
     trial_doc, overflow_records = pymupdf.open(), []
     applied_cnt = overflow_cnt = protected_cnt = 0
     for p_no in sorted(by_page):
-        if p_no > orig_pages:
-            continue
+        if p_no > orig_pages: continue
         page = doc[p_no - 1]
         page_area = max(page.rect.width * page.rect.height, 1.0)
         link_rects = [pymupdf.Rect(lk["from"]) for lk in page.get_links() if lk.get("from")]
@@ -341,20 +346,16 @@ def apply_pdf(pdf_path: Path, db_path: Path, out_path: Path, overflow_html: Path
             fw = "font-weight:bold;" if item["bold"] else ""
             block_html = f"<div style='font-size:{item['font_size']:.1f}pt;line-height:1.15;color:{item['color']};font-family:sans-serif;margin:0;padding:0;{fw}'>{html.escape(item['tgt_text']).replace(chr(10), '<br/>')}</div>"
             trial_doc.new_page(width=page.rect.width, height=page.rect.height)
-            spare_h, scale = trial_doc[-1].insert_htmlbox(write_rect, block_html, scale_low=0.0)
-            trial_doc.delete_page(-1)
+            spare_h, scale = trial_doc[-1].insert_htmlbox(write_rect, block_html, scale_low=0.0); trial_doc.delete_page(-1)
             eff_pt = item["font_size"] * scale
             if spare_h >= 0 and scale >= MIN_FONT_SCALE and eff_pt >= MIN_READABLE_PT:
-                accepted.append((orig_rect, write_rect, block_html, _sample_bg_color(pymupdf, page, orig_rect, item["color"])))
-                used_wrects.append(write_rect)
+                accepted.append((orig_rect, write_rect, block_html, _sample_bg_color(pymupdf, page, orig_rect, item["color"]))); used_wrects.append(write_rect)
             else:
                 overflow_cnt += 1; overflow_records.append({**item, "reason": f"trial_layout_rejected(spare={spare_h:.2f}, scale={scale:.2f}, eff_pt={eff_pt:.1f})"})
         if accepted:
-            for orig_rect, _wr, _bh, bg_fill in accepted:
-                page.add_redact_annot(orig_rect, fill=bg_fill)
+            for orig_rect, _wr, _bh, bg_fill in accepted: page.add_redact_annot(orig_rect, fill=bg_fill)
             page.apply_redactions(images=0, graphics=0)
-            for _or, write_rect, block_html, _bg in accepted:
-                page.insert_htmlbox(write_rect, block_html, scale_low=0.0); applied_cnt += 1
+            for _or, write_rect, block_html, _bg in accepted: page.insert_htmlbox(write_rect, block_html, scale_low=0.0); applied_cnt += 1
 
     trial_doc.close(); out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_pdf = out_path.parent / f".{out_path.name}.tmp.{os.getpid()}.pdf"
@@ -378,8 +379,7 @@ def apply_pdf(pdf_path: Path, db_path: Path, out_path: Path, overflow_html: Path
 
     overflow_out = overflow_html or (out_path.with_suffix(".overflow.html") if overflow_records else None)
     if overflow_out is not None:
-        mf.assert_safe_output_path(pdf_path, overflow_out)
-        _write_overflow_html(overflow_out, pdf_path.name, target_lang, overflow_records)
+        _write_overflow_html(overflow_out, pdf_path.name, target_lang, overflow_records, protected=[pdf_path, db_path])
     return {
         "out": str(out_path), "pages_total": after_pages, "blocks_applied": applied_cnt,
         "blocks_preserved_overflow": overflow_cnt, "blocks_preserved_protected": protected_cnt,

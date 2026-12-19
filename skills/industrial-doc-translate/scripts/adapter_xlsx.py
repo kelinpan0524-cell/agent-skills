@@ -11,11 +11,13 @@ import glossary_qa as gqa, manifest as mf, probe as pr  # noqa: E402
 
 MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 STR_LIT_RE = re.compile(r'"(?:""|[^"])*"')
-DYNAMIC_RE = re.compile(r"\b(?:INDIRECT|OFFSET)\s*\(", re.IGNORECASE)
+DYNAMIC_RE = re.compile(r"\b(?:INDIRECT|OFFSET)\s*\(|\[[^\]]+\]|#REF!", re.IGNORECASE)
 _SH = r"(?:(?P<sh>'[^']+'|[A-Za-z0-9_\u4e00-\u9fff]+)!)?"
 CELL_REF_RE = re.compile(rf"(?<![A-Za-z0-9_]){_SH}(?P<ac1>\$?)(?P<c1>[A-Z]{{1,3}})(?P<ar1>\$?)(?P<r1>\d+)(?::(?P<ac2>\$?)(?P<c2>[A-Z]{{1,3}})(?P<ar2>\$?)(?P<r2>\d+))?(?![A-Za-z0-9_(])")
 WHOLE_COL_RE = re.compile(rf"(?<![A-Za-z0-9_]){_SH}(?P<ac1>\$?)(?P<c1>[A-Z]{{1,3}}):(?P<ac2>\$?)(?P<c2>[A-Z]{{1,3}})(?![A-Za-z0-9_])")
 WHOLE_ROW_RE = re.compile(rf"(?<![A-Za-z0-9_]){_SH}(?P<ar1>\$?)(?P<r1>\d+):(?P<ar2>\$?)(?P<r2>\d+)(?![A-Za-z0-9_])")
+QUAL_NAME_RE = re.compile(r"(?<![A-Za-z0-9_])(?P<sh>'[^']+'|[A-Za-z0-9_\u4e00-\u9fff]+)!(?P<nm>[A-Za-z_\u4e00-\u9fff][A-Za-z0-9_.\u4e00-\u9fff]*)(?![A-Za-z0-9_(:!])")
+CELL_LIKE_RE = re.compile(r"^[A-Z]{1,3}\d+$")
 DISPIMG_RE = re.compile(r'DISPIMG\s*\(\s*"([^"]+)"')
 PURE_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9\-_/.]{2,}$")
 
@@ -43,7 +45,7 @@ def visual_width(text: str) -> float:
 
 def _parse_formula_deps(
     formula: str, default_sheet: str, defined_names: list[tuple[str, str | None, str]],
-    dep_cells: set, dep_cols: set, dep_rows: set, csh=(0, 0), rsh=(0, 0), visited: frozenset[str] = frozenset(),
+    dep_cells: set, dep_cols: set, dep_rows: set, csh=(0, 0), rsh=(0, 0), visited: frozenset = frozenset(),
 ) -> bool:
     clean = STR_LIT_RE.sub('""', formula)
     if DYNAMIC_RE.search(clean): return True
@@ -71,10 +73,27 @@ def _parse_formula_deps(
         sh, r1i, r2i = _split_sh(m, default_sheet), int(m.group("r1")), int(m.group("r2"))
         dep_rows.add((sh, max(1, min(r1i + (0 if m.group("ar1") else dr0), r2i + (0 if m.group("ar2") else dr0))),
                       max(1, max(r1i + (0 if m.group("ar1") else dr1), r2i + (0 if m.group("ar2") else dr1)))))
+    # 跨表显式命名范围（如 Calc 表的 Data!Status -> 查 Data 表局部 definedName 或全局名；无法解析则保守判定动态不安全）
+    for m in QUAL_NAME_RE.finditer(clean):
+        sh, nm = m.group("sh").strip("'"), m.group("nm")
+        if CELL_LIKE_RE.fullmatch(nm): continue
+        nm_low = nm.lower()
+        hit = next((e for n, sc, e in defined_names if n == nm_low and sc == sh), None)
+        if hit is None: hit = next((e for n, sc, e in defined_names if n == nm_low and sc is None), None)
+        if hit is None: return True
+        key = (sh, nm_low)
+        if key not in visited and _parse_formula_deps(hit, sh, defined_names, dep_cells, dep_cols, dep_rows, visited=visited | {key}):
+            return True
+    # 非限定命名范围（本表局部名优先于全局名，且跳过前带 ! 的跨表引用）
+    vis_dn: dict[str, tuple[str, str]] = {}
     for dn_low, dn_scope, dn_expr in defined_names:
-        if (dn_scope and dn_scope != default_sheet) or dn_low in visited: continue
-        if re.search(rf"(?<![A-Za-z0-9_.\u4e00-\u9fff]){re.escape(dn_low)}(?![A-Za-z0-9_(\u4e00-\u9fff])", clean, re.IGNORECASE):
-            if _parse_formula_deps(dn_expr, dn_scope or default_sheet, defined_names, dep_cells, dep_cols, dep_rows, visited=visited | {dn_low}):
+        if dn_scope is None and dn_low not in vis_dn: vis_dn[dn_low] = (default_sheet, dn_expr)
+        elif dn_scope == default_sheet: vis_dn[dn_low] = (dn_scope, dn_expr)
+    for dn_low, (dn_sh, dn_expr) in vis_dn.items():
+        key = (dn_sh, dn_low)
+        if key in visited: continue
+        if re.search(rf"(?<![A-Za-z0-9_.!\u4e00-\u9fff]){re.escape(dn_low)}(?![A-Za-z0-9_(\u4e00-\u9fff])", clean, re.IGNORECASE):
+            if _parse_formula_deps(dn_expr, dn_sh, defined_names, dep_cells, dep_cols, dep_rows, visited=visited | {key}):
                 return True
     return False
 
@@ -150,8 +169,8 @@ def inspect_richdata_ownership(xlsx_path: Path) -> dict[str, str]:
                            if mt.attrib.get("name") == "XLRICHVALUE"), None)
             for fm in (e for e in mr.iter() if _local(e.tag) == "futureMetadata" and e.attrib.get("name") == "XLRICHVALUE"):
                 for i, bk in enumerate(x for x in fm if _local(x.tag) == "bk"):
-                    rvb = next((el for el in bk.iter() if _local(el.tag) == "rvb" and el.attrib.get("i", "").isdigit()), None)
-                    fm_to_rv[i] = int(rvb.attrib["i"]) if rvb is not None else i
+                    rvbs = [el for el in bk.iter() if _local(el.tag) == "rvb"]
+                    fm_to_rv[i] = int(rvbs[0].attrib["i"]) if (len(rvbs) == 1 and rvbs[0].attrib.get("i", "").isdigit()) else -1
             for ve in (e for e in mr.iter() if _local(e.tag) == "valueMetadata"):
                 for vi, bk in enumerate((x for x in ve if _local(x.tag) == "bk"), 1):
                     rcs = [el for el in bk if _local(el.tag) == "rc"]; vm_all[vi] = rcs
@@ -233,6 +252,7 @@ def extract_xlsx(xlsx_path: Path, db_path: Path, pack_paths: list[Path], target_
     conn = mf.open_db(db_path, init=True)
     mf.assert_single_source(conn, fhash, str(xlsx_path))
     mf.store_glossary_snapshot(conn, pack_paths, extra_terms)
+    mf.invalidate_on_glossary_change(conn, engine.version_tag)
     dispimg_own, richdata_own = inspect_dispimg_ownership(xlsx_path), inspect_richdata_ownership(xlsx_path)
     stats = {"extracted": 0, "translatable": 0, "preserved_formula_dep": 0, "preserved_code_or_formula": 0}
     with zipfile.ZipFile(xlsx_path, "r") as zf:
@@ -257,11 +277,11 @@ def extract_xlsx(xlsx_path: Path, db_path: Path, pack_paths: list[Path], target_
                     if not text.strip(): continue
                     if eff_r == 1: col_h[col_let] = text.strip()
                     hdr = col_h.get(col_let, ""); role = "header" if eff_r == 1 else (hdr or f"col_{col_let}"); loc = f"{s_name}!{coord}"
-                    in_dep = (dyn or (s_name, coord) in dep_cells
+                    in_dep = ((s_name, coord) in dep_cells
                               or any(ds == s_name and c1 <= col_i <= c2 for ds, c1, c2 in dep_cols)
                               or any(ds == s_name and r1 <= eff_r <= r2 for ds, r1, r2 in dep_rows))
                     if in_dep:
-                        tr, reason = 0, ("dynamic_formula_workbook_protected" if dyn else "formula_dependency_protected")
+                        tr, reason = 0, "formula_dependency_protected"
                         stats["preserved_formula_dep"] += 1
                     elif PURE_CODE_RE.match(text.strip()):
                         tr, reason = 0, "pure_code_locked"; stats["preserved_code_or_formula"] += 1
@@ -280,7 +300,7 @@ def extract_xlsx(xlsx_path: Path, db_path: Path, pack_paths: list[Path], target_
                         "tgt_masked=CASE WHEN items.cache_key=excluded.cache_key AND items.translatable=excluded.translatable AND items.status='done' THEN items.tgt_masked ELSE NULL END,"
                         "tgt_text=CASE WHEN items.cache_key=excluded.cache_key AND items.translatable=excluded.translatable AND items.status='done' THEN items.tgt_text ELSE NULL END,"
                         "qa_json=CASE WHEN items.cache_key=excluded.cache_key AND items.translatable=excluded.translatable AND items.status='done' THEN items.qa_json ELSE '{}' END,"
-                        "attempt_no=CASE WHEN items.cache_key=excluded.cache_key AND items.translatable=excluded.translatable AND items.status='done' THEN items.attempt_no ELSE 0 END,"
+                        "active_batch_id=CASE WHEN items.cache_key=excluded.cache_key AND items.translatable=excluded.translatable AND items.status='done' THEN items.active_batch_id ELSE '' END,"
                         "status=CASE WHEN items.cache_key=excluded.cache_key AND items.translatable=excluded.translatable AND items.status='done' THEN 'done' ELSE excluded.status END,"
                         "updated_at=excluded.updated_at",
                         (f"{xlsx_path.name}#{loc}", str(xlsx_path), fhash, loc, hdr, role, text, s_msk,

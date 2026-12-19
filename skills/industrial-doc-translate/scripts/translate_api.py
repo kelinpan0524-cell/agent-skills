@@ -239,19 +239,21 @@ def _queue_counts(db_path: Path) -> tuple[int, int]:
     return pend, running
 
 
-def _queue_failed_for_retry(db_path: Path, max_retries: int) -> dict[str, list[str]]:
+def _queue_failed_for_retry(db_path: Path, max_retries: int, retry_counts: dict[str, int]) -> dict[str, list[str]]:
     conn = mf.open_db(db_path)
     src_hash = mf.get_meta(conn).get("source_sha256", "").strip()
     where_src = "file_hash=? AND " if src_hash else ""
     rows = conn.execute(
-        f"SELECT item_id, attempt_no, qa_json FROM items WHERE {where_src}translatable=1 AND status='failed'",
+        f"SELECT item_id, qa_json FROM items WHERE {where_src}translatable=1 AND status='failed'",
         (src_hash,) if src_hash else (),
     ).fetchall()
     feedback, ts = {}, mf.now_iso()
     for r in rows:
-        if int(r["attempt_no"]) <= max_retries:
-            feedback[r["item_id"]] = json.loads(r["qa_json"] or "{}").get("blockers") or ["previous_qa_failed"]
-            conn.execute("UPDATE items SET status='retry', updated_at=? WHERE item_id=? AND status='failed'", (ts, r["item_id"]))
+        iid = r["item_id"]
+        if retry_counts.get(iid, 0) < max_retries:
+            retry_counts[iid] = retry_counts.get(iid, 0) + 1
+            feedback[iid] = json.loads(r["qa_json"] or "{}").get("blockers") or ["previous_qa_failed"]
+            conn.execute("UPDATE items SET status='retry', active_batch_id='', updated_at=? WHERE item_id=? AND status='failed'", (ts, iid))
     conn.commit(); conn.close()
     return feedback
 
@@ -280,20 +282,29 @@ def run_translation(
     limiter = RateLimiter()
     batches_done = total_dispatched = total_committed = qa_retry_rounds = qa_retried_items = qa_fixed_on_retry = 0
     retried_ever: set[str] = set()
+    retry_counts: dict[str, int] = {}
     blocker_cache: dict[str, list[str]] = {}
 
-    def _run_batch(batch_payload: dict) -> tuple[list[dict], dict[str, str]]:
+    def _run_batch(batch_payload: dict) -> tuple[dict, dict[str, str]]:
         units, tlang = batch_payload["units"], batch_payload["target_lang"]
         if mock_translator:
             valid_map, bad_map = _mock_translate_batch(units, tlang, fail_ids)
         else:
             valid_map, bad_map = _call_openai_compat(units, tlang, resolved_base, resolved_model, api_key, timeout, limiter)
-        # P1-12: 严禁拿原文冒充缺项/空译文！异常项提交空串由 manifest.commit_batch 判 failed 并仅对异常项定向重试
+        # P1-12: 严禁拿原文冒充缺项/空译文！并透传批次来源元数据供 manifest.commit_batch 核验
         commit_units = [
-            {"item_id": u["item_id"], "attempt_no": u["attempt_no"], "tgt_masked": valid_map.get(u["item_id"], "")}
+            {"item_id": u["item_id"], "attempt_no": u["attempt_no"], "batch_id": u.get("batch_id", batch_payload.get("batch_id", "")),
+             "tgt_masked": valid_map.get(u["item_id"], "")}
             for u in units
         ]
-        return commit_units, bad_map
+        commit_doc = {
+            "job_id": batch_payload.get("job_id", ""),
+            "source_sha256": batch_payload.get("source_sha256", ""),
+            "batch_id": batch_payload.get("batch_id", ""),
+            "glossary_version": batch_payload.get("glossary_version", ""),
+            "units": commit_units,
+        }
+        return commit_doc, bad_map
 
     with tempfile.TemporaryDirectory(prefix="tx_api_") as td:
         td_path = Path(td)
@@ -319,14 +330,14 @@ def run_translation(
                 wave_batches.append(b)
 
             if not wave_batches:
-                # P1-13: 退出前重新查 DB 确认 pending/retry/running 均已清零，再检查 QA 重试队列
+                # P1-13 & P1-R02: 退出前复核 pending/retry；仅在 recover_running=True 时才恢复 running，绝不抢走外部正在执行的任务
                 pend_left, run_left = _queue_counts(db_path)
                 if pend_left > 0:
                     continue
-                if run_left > 0:
-                    mf.recover_running(db_path)
+                if run_left > 0 and recover_running:
+                    recovered += mf.recover_running(db_path)["recovered_running"]
                     continue
-                fb = _queue_failed_for_retry(db_path, max_retries)
+                fb = _queue_failed_for_retry(db_path, max_retries, retry_counts)
                 if not fb:
                     break
                 qa_retry_rounds += 1
@@ -337,13 +348,13 @@ def run_translation(
 
             with ThreadPoolExecutor(max_workers=min(concurrency, len(wave_batches))) as pool:
                 for fut in as_completed([pool.submit(_run_batch, b) for b in wave_batches]):
-                    out_units, bad_map = fut.result()
+                    commit_doc, bad_map = fut.result()
                     for iid, reason in bad_map.items():
                         blocker_cache[iid] = [f"api_response_invalid: {reason}"]
                     batches_done += 1
-                    total_dispatched += len(out_units)
+                    total_dispatched += len(commit_doc["units"])
                     out_file = td_path / f"commit_{batches_done}.json"
-                    out_file.write_text(json.dumps({"units": out_units}, ensure_ascii=False), encoding="utf-8")
+                    out_file.write_text(json.dumps(commit_doc, ensure_ascii=False), encoding="utf-8")
                     total_committed += int(mf.commit_batch(db_path, out_file)["committed"])
 
     if retried_ever:
@@ -355,9 +366,11 @@ def run_translation(
         ).fetchone()[0])
         conn.close()
 
+    _pend_final, run_final = _queue_counts(db_path)
     funnel = mf.status_funnel(db_path)["funnel"]
     return {
         "mode": "mock" if mock_translator else "openai_compat", "recovered_running": recovered,
+        "remaining_running": run_final, "running_untouched": run_final if not recover_running else 0,
         "batches_processed": batches_done, "units_dispatched": total_dispatched, "units_committed": total_committed,
         "qa_retry_rounds": qa_retry_rounds, "qa_retried_items": qa_retried_items,
         "qa_fixed_on_retry": qa_fixed_on_retry, "still_failed": funnel["failed"], "funnel": funnel,

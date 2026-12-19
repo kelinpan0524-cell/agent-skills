@@ -2,14 +2,14 @@
 """
 统一「逐位置翻译任务清单」SQLite 管理器（100% Python 标准库）。
 核心保障：
-  1. 单源单库门禁（assert_single_source）与输入/输出防覆写门禁（assert_safe_output_path）；
-  2. 词库快照冻结（glossary_snapshot_json）：commit 必须基于建单快照质检，缺快照直接拒写；
-  3. 单写入者 SQLite 事务 + attempt_no 条件提交 + 连续缓存命中穿透扫描；
+  1. 原件/任务库防覆写（assert_safe_output_path + atomic_write_text）与单源单库门禁（assert_single_source）；
+  2. 强来源绑定（job_id + source_sha256 + batch_id/active_batch_id + glossary_version），彻底阻断跨库串写与旧批抢写；
+  3. 词库快照冻结（glossary_snapshot_json）与词库变更全库失效（invalidate_on_glossary_change，attempt_no 永不归零）；
   4. 状态白名单 DELIVERABLE_STATUSES：严禁将 QA 失败项混充正式译文交付。
 """
 from __future__ import annotations
 
-import argparse, hashlib, html, json, os, sqlite3, sys, tempfile
+import argparse, hashlib, html, json, os, sqlite3, sys, tempfile, uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -21,30 +21,15 @@ SUPPORTED_SCHEMA_VERSION = 1
 DELIVERABLE_STATUSES = ("done", "needs_review")
 
 SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS job_meta (
-  key TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-);
+CREATE TABLE IF NOT EXISTS job_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS items (
-  item_id TEXT PRIMARY KEY,
-  file_path TEXT NOT NULL,
-  file_hash TEXT NOT NULL,
-  locator TEXT NOT NULL,
-  header_context TEXT NOT NULL DEFAULT '',
-  column_role TEXT NOT NULL DEFAULT '',
-  src_text TEXT NOT NULL,
-  src_masked TEXT NOT NULL DEFAULT '',
-  dnt_map_json TEXT NOT NULL DEFAULT '{}',
-  matched_terms_json TEXT NOT NULL DEFAULT '[]',
-  translatable INTEGER NOT NULL DEFAULT 1,
-  preserve_reason TEXT NOT NULL DEFAULT '',
-  cache_key TEXT NOT NULL DEFAULT '',
-  tgt_masked TEXT,
-  tgt_text TEXT,
-  status TEXT NOT NULL DEFAULT 'pending',
-  attempt_no INTEGER NOT NULL DEFAULT 0,
-  qa_json TEXT NOT NULL DEFAULT '{}',
-  updated_at TEXT NOT NULL
+  item_id TEXT PRIMARY KEY, file_path TEXT NOT NULL, file_hash TEXT NOT NULL, locator TEXT NOT NULL,
+  header_context TEXT NOT NULL DEFAULT '', column_role TEXT NOT NULL DEFAULT '', src_text TEXT NOT NULL,
+  src_masked TEXT NOT NULL DEFAULT '', dnt_map_json TEXT NOT NULL DEFAULT '{}',
+  matched_terms_json TEXT NOT NULL DEFAULT '[]', translatable INTEGER NOT NULL DEFAULT 1,
+  preserve_reason TEXT NOT NULL DEFAULT '', cache_key TEXT NOT NULL DEFAULT '', tgt_masked TEXT, tgt_text TEXT,
+  status TEXT NOT NULL DEFAULT 'pending', attempt_no INTEGER NOT NULL DEFAULT 0,
+  active_batch_id TEXT NOT NULL DEFAULT '', qa_json TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_items_status ON items(status);
 CREATE INDEX IF NOT EXISTS idx_items_cache ON items(cache_key);
@@ -56,16 +41,33 @@ def now_iso() -> str:
 
 
 def assert_safe_output_path(src: Path, dst: Path) -> None:
-    """P0-01 原件防损毁门禁：覆盖相对路径、软链接与硬链接，严禁输出指向输入原件。"""
+    """P0-01 原件防损毁门禁：覆盖相对路径、软链接与硬链接，严禁输出指向受保护文件。"""
     src_p, dst_p = Path(src), Path(dst)
     if src_p.resolve(strict=False) == dst_p.resolve(strict=False):
-        raise RuntimeError(f"安全红线（P0-01）：输出路径 {dst_p} 与输入原件 {src_p} 指向同一文件，严禁覆写原件！")
+        raise RuntimeError(f"安全红线（P0-01）：输出路径 {dst_p} 与受保护文件 {src_p} 指向同一文件，严禁覆写！")
     if src_p.exists() and dst_p.exists():
         try:
             if os.path.samefile(src_p, dst_p):
-                raise RuntimeError(f"安全红线（P0-01）：输出路径 {dst_p} 与输入原件 {src_p} 互为同一底层文件（硬链/软链），严禁覆写原件！")
+                raise RuntimeError(f"安全红线（P0-01）：输出路径 {dst_p} 与受保护文件 {src_p} 互为同一底层文件，严禁覆写！")
         except OSError:
             pass
+
+
+def atomic_write_text(out_path: Path, text: str, protected_paths: list[Path] | None = None) -> None:
+    """P0-01 原子写文本：先校验所有受保护路径，写入同目录临时文件后再 os.replace。"""
+    dst = Path(out_path)
+    for p in (protected_paths or []):
+        assert_safe_output_path(p, dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.tmp.", dir=str(dst.parent))
+    tmp_p = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp_p, dst)
+    except Exception:
+        tmp_p.unlink(missing_ok=True)
+        raise
 
 
 def assert_single_source(conn: sqlite3.Connection, file_hash: str, source_file: str) -> None:
@@ -90,8 +92,7 @@ def store_glossary_snapshot(conn: sqlite3.Connection, pack_paths: list[Path], ex
         if not pp.is_file():
             raise FileNotFoundError(f"词库文件不存在：{pp}")
         packs_data.append(json.loads(pp.read_text(encoding="utf-8")))
-    snap = {"packs": packs_data, "extra_terms": dict(extra_terms or {})}
-    set_meta(conn, {"glossary_snapshot_json": json.dumps(snap, ensure_ascii=False)})
+    set_meta(conn, {"glossary_snapshot_json": json.dumps({"packs": packs_data, "extra_terms": dict(extra_terms or {})}, ensure_ascii=False)})
 
 
 def load_glossary_from_db(conn: sqlite3.Connection) -> gqa.GlossaryEngine:
@@ -108,6 +109,20 @@ def load_glossary_from_db(conn: sqlite3.Connection) -> gqa.GlossaryEngine:
     return gqa.GlossaryEngine(pack_paths=[], extra_terms=snap.get("extra_terms") or {}, pack_dicts=snap["packs"])
 
 
+def invalidate_on_glossary_change(conn: sqlite3.Connection, new_glossary_version: str) -> int:
+    """P1-11: 词库版本变动时立即使全库旧版本记录失效，且永不将 attempt_no 归零以彻底阻断迟到旧批次抢写。"""
+    old_ver = get_meta(conn).get("glossary_version", "").strip()
+    if not old_ver or old_ver == new_glossary_version:
+        return 0
+    cur = conn.execute(
+        "UPDATE items SET status='pending', tgt_masked=NULL, tgt_text=NULL, qa_json='{}', active_batch_id='', updated_at=? "
+        "WHERE translatable=1",
+        (now_iso(),),
+    )
+    conn.commit()
+    return cur.rowcount
+
+
 def open_db(db_path: Path, init: bool = False) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=30)
@@ -115,19 +130,19 @@ def open_db(db_path: Path, init: bool = False) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL;")
     if init:
         conn.executescript(SCHEMA_SQL)
-        if conn.execute("SELECT value FROM job_meta WHERE key='manifest_schema_version'").fetchone() is None:
-            conn.execute("INSERT INTO job_meta(key, value) VALUES('manifest_schema_version', ?)", (str(SUPPORTED_SCHEMA_VERSION),))
-            conn.commit()
+        conn.execute("INSERT OR IGNORE INTO job_meta(key, value) VALUES('manifest_schema_version', ?)", (str(SUPPORTED_SCHEMA_VERSION),))
+        conn.execute("INSERT OR IGNORE INTO job_meta(key, value) VALUES('job_id', ?)", (uuid.uuid4().hex,))
+        conn.commit()
     row = conn.execute("SELECT value FROM job_meta WHERE key='manifest_schema_version'").fetchone()
     if row is None:
+        conn.close(); raise RuntimeError("任务库缺少 manifest_schema_version 元数据，拒绝操作。")
+    if (db_ver := int(row["value"])) > SUPPORTED_SCHEMA_VERSION:
         conn.close()
-        raise RuntimeError("任务库缺少 manifest_schema_version 元数据，拒绝操作。")
-    db_ver = int(row["value"])
-    if db_ver > SUPPORTED_SCHEMA_VERSION:
-        conn.close()
-        raise RuntimeError(
-            f"版本不兼容（V01 防护）：任务库 schema={db_ver} 高于当前脚本支持版本 {SUPPORTED_SCHEMA_VERSION}，禁止旧程序续写！"
-        )
+        raise RuntimeError(f"版本不兼容（V01 防护）：任务库 schema={db_ver} 高于支持版本 {SUPPORTED_SCHEMA_VERSION}，禁止旧程序续写！")
+    if "active_batch_id" not in {r["name"] for r in conn.execute("PRAGMA table_info(items)").fetchall()}:
+        conn.execute("ALTER TABLE items ADD COLUMN active_batch_id TEXT NOT NULL DEFAULT ''")
+    conn.execute("INSERT OR IGNORE INTO job_meta(key, value) VALUES('job_id', ?)", (uuid.uuid4().hex,))
+    conn.commit()
     return conn
 
 
@@ -147,10 +162,10 @@ def get_meta(conn: sqlite3.Connection) -> dict[str, str]:
 
 
 def recover_running(db_path: Path) -> dict:
-    """将中断残留的 running 单元恢复为 retry，供 Agent 原生或执行器断点续跑。"""
+    """将中断残留的 running 单元恢复为 retry 并清空旧 active_batch_id。"""
     conn = open_db(db_path)
     src_hash = get_meta(conn).get("source_sha256", "").strip()
-    sql = "UPDATE items SET status='retry', updated_at=? WHERE translatable=1 AND status='running'" + (" AND file_hash=?" if src_hash else "")
+    sql = "UPDATE items SET status='retry', active_batch_id='', updated_at=? WHERE translatable=1 AND status='running'" + (" AND file_hash=?" if src_hash else "")
     cur = conn.execute(sql, (now_iso(), src_hash) if src_hash else (now_iso(),))
     recovered = cur.rowcount
     conn.commit(); conn.close()
@@ -160,56 +175,48 @@ def recover_running(db_path: Path) -> dict:
 def next_batch(db_path: Path, limit: int, out_path: Path | None) -> dict:
     conn = open_db(db_path)
     meta = get_meta(conn)
-    src_hash = meta.get("source_sha256", "").strip()
-    batch_units: list[dict] = []
-    cache_hits, last_rowid, ts = 0, 0, now_iso()
-    scan_chunk = max(limit * 2, 50)
-    where_src = "file_hash=? AND " if src_hash else ""
+    protected = [Path(db_path)] + ([Path(meta["source_file"])] if meta.get("source_file") else [])
+    if out_path is not None:
+        try:
+            for p in protected: assert_safe_output_path(p, out_path)
+        except Exception:
+            conn.close(); raise
 
+    src_hash, batch_id, batch_units = meta.get("source_sha256", "").strip(), uuid.uuid4().hex, []
+    cache_hits, last_rowid, ts, scan_chunk = 0, 0, now_iso(), max(limit * 2, 50)
+    where_src = "file_hash=? AND " if src_hash else ""
     while len(batch_units) < limit:
-        params = (src_hash, last_rowid, scan_chunk) if src_hash else (last_rowid, scan_chunk)
         rows = conn.execute(
             f"SELECT rowid AS _rid, * FROM items WHERE {where_src}translatable=1 AND status IN ('pending', 'retry') "
-            "AND rowid > ? ORDER BY rowid LIMIT ?", params
+            "AND rowid > ? ORDER BY rowid LIMIT ?", (src_hash, last_rowid, scan_chunk) if src_hash else (last_rowid, scan_chunk),
         ).fetchall()
-        if not rows:
-            break
+        if not rows: break
         for r in rows:
             last_rowid = int(r["_rid"])
-            cached = conn.execute(
-                "SELECT tgt_masked, tgt_text, qa_json FROM items WHERE file_hash=? AND cache_key=? AND status='done' LIMIT 1",
-                (r["file_hash"], r["cache_key"]),
-            ).fetchone()
+            cached = conn.execute("SELECT tgt_masked, tgt_text, qa_json FROM items WHERE file_hash=? AND cache_key=? AND status='done' LIMIT 1", (r["file_hash"], r["cache_key"])).fetchone()
             if cached:
-                conn.execute(
-                    "UPDATE items SET tgt_masked=?, tgt_text=?, qa_json=?, status='done', updated_at=? WHERE item_id=?",
-                    (cached["tgt_masked"], cached["tgt_text"], cached["qa_json"], ts, r["item_id"]),
-                )
-                cache_hits += 1
-                continue
+                conn.execute("UPDATE items SET tgt_masked=?, tgt_text=?, qa_json=?, status='done', active_batch_id='', updated_at=? WHERE item_id=?",
+                             (cached["tgt_masked"], cached["tgt_text"], cached["qa_json"], ts, r["item_id"]))
+                cache_hits += 1; continue
             new_attempt = int(r["attempt_no"]) + 1
-            conn.execute("UPDATE items SET status='running', attempt_no=?, updated_at=? WHERE item_id=?", (new_attempt, ts, r["item_id"]))
+            conn.execute("UPDATE items SET status='running', attempt_no=?, active_batch_id=?, updated_at=? WHERE item_id=?", (new_attempt, batch_id, ts, r["item_id"]))
             batch_units.append({
-                "item_id": r["item_id"], "attempt_no": new_attempt, "locator": r["locator"],
+                "item_id": r["item_id"], "attempt_no": new_attempt, "batch_id": batch_id, "locator": r["locator"],
                 "header_context": r["header_context"], "column_role": r["column_role"],
                 "src_masked": r["src_masked"], "matched_terms": json.loads(r["matched_terms_json"]),
             })
-            if len(batch_units) >= limit:
-                break
+            if len(batch_units) >= limit: break
 
-    remaining = int(conn.execute(
-        f"SELECT COUNT(*) FROM items WHERE {where_src}translatable=1 AND status IN ('pending', 'retry')",
-        (src_hash,) if src_hash else (),
-    ).fetchone()[0])
-    conn.commit(); conn.close()
+    remaining = int(conn.execute(f"SELECT COUNT(*) FROM items WHERE {where_src}translatable=1 AND status IN ('pending', 'retry')", (src_hash,) if src_hash else ()).fetchone()[0])
     payload = {
-        "schema_version": SUPPORTED_SCHEMA_VERSION, "target_lang": meta.get("target_lang", "en"),
-        "glossary_version": meta.get("glossary_version", "none"), "cache_hits": cache_hits,
-        "remaining_pending": remaining, "units": batch_units,
+        "schema_version": SUPPORTED_SCHEMA_VERSION, "job_id": meta.get("job_id", ""), "source_sha256": src_hash,
+        "batch_id": batch_id, "target_lang": meta.get("target_lang", "en"), "glossary_version": meta.get("glossary_version", "none"),
+        "cache_hits": cache_hits, "remaining_pending": remaining, "units": batch_units,
     }
-    if out_path:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    if out_path is not None:
+        try: atomic_write_text(out_path, json.dumps(payload, ensure_ascii=False, indent=2), protected_paths=protected)
+        except Exception: conn.rollback(); conn.close(); raise
+    conn.commit(); conn.close()
     return payload
 
 
@@ -218,21 +225,37 @@ def commit_batch(db_path: Path, in_path: Path) -> dict:
     meta = get_meta(conn)
     engine = load_glossary_from_db(conn)
     target_lang = meta.get("target_lang", "en")
+    db_job_id = meta.get("job_id", "").strip()
     src_hash = meta.get("source_sha256", "").strip()
+    db_gl_ver = meta.get("glossary_version", "").strip()
 
     data = json.loads(in_path.read_text(encoding="utf-8"))
+    # P1-01 & P1-11: 严格核对 job_id、source_sha256 与 glossary_version，彻底堵死同名文件跨库串写
+    sub_job_id = str(data.get("job_id", "")).strip()
+    sub_src_hash = str(data.get("source_sha256", "")).strip()
+    sub_gl_ver = str(data.get("glossary_version", "")).strip()
+    sub_batch_id = str(data.get("batch_id", "")).strip()
+    if db_job_id and sub_job_id != db_job_id:
+        conn.close(); raise RuntimeError(f"提交批次来源不匹配（P1-01）：job_id={sub_job_id!r} != {db_job_id!r}，拒绝跨库串写！")
+    if src_hash and sub_src_hash != src_hash:
+        conn.close(); raise RuntimeError(f"提交批次源文件指纹不匹配（P1-01）：source_sha256={sub_src_hash[:12]!r} != {src_hash[:12]!r}，拒绝提交！")
+    if db_gl_ver and sub_gl_ver and sub_gl_ver != db_gl_ver:
+        conn.close(); raise RuntimeError(f"提交批次词库版本已过期（P1-11）：{sub_gl_ver!r} != {db_gl_ver!r}，拒绝写入旧版本译文！")
+
     committed = ignored_stale = failed = warned = 0
     ts = now_iso()
-
     for unit in data.get("units", []):
         if not isinstance(unit, dict) or "item_id" not in unit or "attempt_no" not in unit:
-            ignored_stale += 1
-            continue
+            ignored_stale += 1; continue
         item_id, attempt_no = unit["item_id"], int(unit["attempt_no"])
+        u_batch = str(unit.get("batch_id") or sub_batch_id).strip()
         row = conn.execute("SELECT * FROM items WHERE item_id=?", (item_id,)).fetchone()
-        if row is None or row["status"] != "running" or int(row["attempt_no"]) != attempt_no or (src_hash and row["file_hash"] != src_hash):
-            ignored_stale += 1
-            continue
+        if (
+            row is None or row["status"] != "running" or int(row["attempt_no"]) != attempt_no
+            or not u_batch or row["active_batch_id"] != u_batch
+            or (src_hash and row["file_hash"] != src_hash)
+        ):
+            ignored_stale += 1; continue
 
         raw_tgt = unit.get("tgt_masked")
         if not isinstance(raw_tgt, str) or not raw_tgt.strip():
@@ -240,34 +263,23 @@ def commit_batch(db_path: Path, in_path: Path) -> dict:
             qa = {"status": "failed", "blockers": ["empty_translation: 译文为空、纯空白或非字符串"], "warnings": []}
         else:
             tgt_masked = raw_tgt
-            dnt_map = json.loads(row["dnt_map_json"])
-            matched = json.loads(row["matched_terms_json"])
+            dnt_map, matched = json.loads(row["dnt_map_json"]), json.loads(row["matched_terms_json"])
             tgt_restored = engine.restore_dnt(tgt_masked, dnt_map)
-            qa = gqa.run_semantic_qa(
-                row["src_text"], row["src_masked"], tgt_masked, tgt_restored, dnt_map, matched, engine, target_lang=target_lang
-            )
+            qa = gqa.run_semantic_qa(row["src_text"], row["src_masked"], tgt_masked, tgt_restored, dnt_map, matched, engine, target_lang=target_lang)
 
-        if qa["status"] == "failed":
-            new_status = "failed"
-            failed += 1
-        elif qa["status"] == "warn":
-            new_status = "needs_review"
-            warned += 1
-        else:
-            new_status = "done"
+        new_status = "failed" if qa["status"] == "failed" else ("needs_review" if qa["status"] == "warn" else "done")
+        if new_status == "failed": failed += 1
+        elif new_status == "needs_review": warned += 1
 
         cur = conn.execute(
-            "UPDATE items SET tgt_masked=?, tgt_text=?, qa_json=?, status=?, updated_at=? "
-            "WHERE item_id=? AND attempt_no=? AND status='running'",
-            (tgt_masked, tgt_restored, json.dumps(qa, ensure_ascii=False), new_status, ts, item_id, attempt_no),
+            "UPDATE items SET tgt_masked=?, tgt_text=?, qa_json=?, status=?, active_batch_id='', updated_at=? "
+            "WHERE item_id=? AND attempt_no=? AND active_batch_id=? AND status='running'",
+            (tgt_masked, tgt_restored, json.dumps(qa, ensure_ascii=False), new_status, ts, item_id, attempt_no, u_batch),
         )
-        if cur.rowcount == 1:
-            committed += 1
-        else:
-            ignored_stale += 1
+        if cur.rowcount == 1: committed += 1
+        else: ignored_stale += 1
 
-    conn.commit()
-    conn.close()
+    conn.commit(); conn.close()
     return {"committed": committed, "ignored_stale_or_dup": ignored_stale, "needs_review": warned, "failed": failed}
 
 
@@ -282,8 +294,7 @@ def status_funnel(db_path: Path) -> dict:
               "skipped": 0, "needs_review": 0, "failed": 0, "pending_or_running": 0}
     st_map = {"done": "translated_done", "needs_review": "needs_review", "failed": "failed"}
     for r in rows:
-        cnt = int(r["cnt"])
-        funnel["total_items"] += cnt
+        cnt = int(r["cnt"]); funnel["total_items"] += cnt
         if int(r["translatable"]) == 0:
             funnel["skipped" if r["status"] == "skipped" else "preserved_unmodified"] += cnt
         else:
@@ -295,8 +306,7 @@ def status_funnel(db_path: Path) -> dict:
 def export_html(db_path: Path, out_path: Path, mode: str = "side-by-side") -> None:
     conn = open_db(db_path)
     meta = get_meta(conn)
-    if meta.get("source_file"):
-        assert_safe_output_path(Path(meta["source_file"]), out_path)
+    protected = [Path(db_path)] + ([Path(meta["source_file"])] if meta.get("source_file") else [])
     src_hash = meta.get("source_sha256", "").strip()
     sql = "SELECT * FROM items" + (" WHERE file_hash=?" if src_hash else "") + " ORDER BY rowid"
     rows = conn.execute(sql, (src_hash,) if src_hash else ()).fetchall()
@@ -304,8 +314,7 @@ def export_html(db_path: Path, out_path: Path, mode: str = "side-by-side") -> No
 
     trs = []
     for r in rows:
-        qa = json.loads(r["qa_json"] or "{}")
-        st = r["status"]
+        qa, st = json.loads(r["qa_json"] or "{}"), r["status"]
         note = "; ".join(qa.get("blockers", []) + qa.get("warnings", [])) or r["preserve_reason"]
         if st in DELIVERABLE_STATUSES and r["tgt_text"] is not None:
             tgt_html = html.escape(r["tgt_text"])
@@ -314,17 +323,9 @@ def export_html(db_path: Path, out_path: Path, mode: str = "side-by-side") -> No
         else:
             tgt_html = html.escape(f"[{r['preserve_reason'] or st}]")
         if mode == "stacked":
-            trs.append(
-                f"<tr><td class='loc'>{html.escape(r['locator'])}</td>"
-                f"<td><div>{html.escape(r['src_text'])}</div><div class='tgt'>{tgt_html}</div></td>"
-                f"<td class='st'>{html.escape(st)}<div class='note'>{html.escape(note)}</div></td></tr>"
-            )
+            trs.append(f"<tr><td class='loc'>{html.escape(r['locator'])}</td><td><div>{html.escape(r['src_text'])}</div><div class='tgt'>{tgt_html}</div></td><td class='st'>{html.escape(st)}<div class='note'>{html.escape(note)}</div></td></tr>")
         else:
-            trs.append(
-                f"<tr><td class='loc'>{html.escape(r['locator'])}</td><td>{html.escape(r['header_context'])}</td>"
-                f"<td>{html.escape(r['src_text'])}</td><td class='tgt'>{tgt_html}</td>"
-                f"<td class='st'>{html.escape(st)}<div class='note'>{html.escape(note)}</div></td></tr>"
-            )
+            trs.append(f"<tr><td class='loc'>{html.escape(r['locator'])}</td><td>{html.escape(r['header_context'])}</td><td>{html.escape(r['src_text'])}</td><td class='tgt'>{tgt_html}</td><td class='st'>{html.escape(st)}<div class='note'>{html.escape(note)}</div></td></tr>")
     header_cols = "<th>位置</th><th>原文 / 译文</th><th>状态与说明</th>" if mode == "stacked" else "<th>位置</th><th>栏目</th><th>原文</th><th>译文</th><th>状态与说明</th>"
     doc = (
         "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'/><title>双语对照译稿</title>"
@@ -338,79 +339,75 @@ def export_html(db_path: Path, out_path: Path, mode: str = "side-by-side") -> No
         f"<h2>工业多格式双语对照译稿</h2><div class='meta'>目标语种：{html.escape(meta.get('target_lang', 'en'))} | 词库版本：{html.escape(meta.get('glossary_version', 'none'))} | 模式：{html.escape(mode)}</div>"
         f"<table><thead><tr>{header_cols}</tr></thead><tbody>{''.join(trs)}</tbody></table></body></html>"
     )
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(doc, encoding="utf-8")
+    atomic_write_text(out_path, doc, protected_paths=protected)
 
 
 def _run_self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="manifest_st_") as td:
         tdir = Path(td)
         src_f, sym_f = tdir / "src.txt", tdir / "sym.txt"
-        src_f.write_text("x", encoding="utf-8")
-        sym_f.symlink_to(src_f)
+        src_f.write_text("ORIG_KEEP", encoding="utf-8"); sym_f.symlink_to(src_f)
         for bad_dst in (src_f, sym_f):
             try:
-                assert_safe_output_path(src_f, bad_dst)
-                raise AssertionError("P0-01 must block samefile/symlink")
-            except RuntimeError:
-                pass
+                assert_safe_output_path(src_f, bad_dst); raise AssertionError("P0-01 must block samefile/symlink")
+            except RuntimeError: pass
         db = tdir / "job.sqlite"
         conn = open_db(db, init=True)
         set_meta(conn, {"target_lang": "en", "glossary_version": "v1", "source_sha256": "h1", "source_file": str(src_f)})
-        # P1-01: 拒绝混写不同源文件
-        try:
-            assert_single_source(conn, "h2", "b.docx")
-            raise AssertionError("P1-01 must reject second source file")
-        except RuntimeError:
-            pass
-        # P1-10: 缺少快照必须拒绝加载
-        try:
-            load_glossary_from_db(conn)
-            raise AssertionError("P1-10 must reject missing snapshot")
-        except RuntimeError:
-            pass
+        for fn in (lambda: assert_single_source(conn, "h2", "b.docx"), lambda: load_glossary_from_db(conn)):
+            try: fn(); raise AssertionError("guard must reject")
+            except RuntimeError: pass
         store_glossary_snapshot(conn, [], {})
-        k1 = make_cache_key("套", "en", "计量单位", "unit", "v1")
-        k2 = make_cache_key("套", "en", "零件名称", "part", "v1")
+        k1, k2 = make_cache_key("套", "en", "计量单位", "unit", "v1"), make_cache_key("套", "en", "零件名称", "part", "v1")
         assert k1 != k2
         ts = now_iso()
         conn.execute(
             "INSERT INTO items(item_id,file_path,file_hash,locator,header_context,column_role,src_text,src_masked,cache_key,status,attempt_no,updated_at) "
             "VALUES('u1','a.xlsx','h1','S!C2','计量单位','unit','套','套',?,'pending',0,?),"
             "('u2','a.xlsx','h1','S!C3','计量单位','unit','套','套',?,'pending',0,?),"
-            "('u3','a.xlsx','h1','S!C4','零件名称','part','控制臂','控制臂',?,'pending',0,?)",
-            (k1, ts, k1, ts, k2, ts),
+            "('u3','a.xlsx','h1','S!C4','零件名称','part','控制臂','控制臂',?,'pending',0,?)", (k1, ts, k1, ts, k2, ts),
         )
         conn.commit(); conn.close()
-        b = next_batch(db, 1, None)
-        assert len(b["units"]) == 1 and b["units"][0]["attempt_no"] == 1 and b["remaining_pending"] == 2
+        # P0-01: next_batch --out 指向原件或 DB 必须在改 running 前拒绝
+        for bad_out in (src_f, db):
+            try:
+                next_batch(db, 1, bad_out); raise AssertionError("P0-01 next_batch must reject protected path")
+            except RuntimeError: pass
+        assert src_f.read_text(encoding="utf-8") == "ORIG_KEEP"
+        b = next_batch(db, 1, tdir / "b1.json")
+        assert len(b["units"]) == 1 and b["units"][0]["attempt_no"] == 1 and b["job_id"] and b["batch_id"] and b["remaining_pending"] == 2
+        # P1-01: 跨库伪造 job_id / source_sha256 必须拒交
         in_f = tdir / "out.json"
-        in_f.write_text(json.dumps({"units": [
+        for bad_hdr in ({"job_id": "wrong", "source_sha256": "h1", "batch_id": b["batch_id"]}, {"job_id": b["job_id"], "source_sha256": "wrong", "batch_id": b["batch_id"]}):
+            in_f.write_text(json.dumps({**bad_hdr, "units": [{"item_id": "u1", "attempt_no": 1, "tgt_masked": "Set"}]}), encoding="utf-8")
+            try: commit_batch(db, in_f); raise AssertionError("P1-01 must reject mismatched job/source")
+            except RuntimeError: pass
+        in_f.write_text(json.dumps({"job_id": b["job_id"], "source_sha256": "h1", "batch_id": b["batch_id"], "units": [
             {"item_id": "u1", "attempt_no": 99, "tgt_masked": "WrongStale"},
+            {"item_id": "u1", "attempt_no": 1, "batch_id": "bad_batch", "tgt_masked": "WrongBatch"},
             {"item_id": "u1", "attempt_no": 1, "tgt_masked": "Set"},
             {"item_id": "u1", "attempt_no": 1, "tgt_masked": "Dup"},
         ]}), encoding="utf-8")
         c = commit_batch(db, in_f)
-        assert c["committed"] == 1 and c["ignored_stale_or_dup"] == 2
-        # P1-13: 缓存命中 u2 后继续扫描取到 u3
+        assert c["committed"] == 1 and c["ignored_stale_or_dup"] == 3
         b2 = next_batch(db, 1, None)
         assert b2["cache_hits"] == 1 and len(b2["units"]) == 1 and b2["units"][0]["item_id"] == "u3"
-        # P1-12 + P1-14: 空译文标 failed，export_html 绝不展示错误译文
-        in_f.write_text(json.dumps({"units": [{"item_id": "u3", "attempt_no": 1, "tgt_masked": "   "}]}), encoding="utf-8")
+        # P1-11: 词库变化使全库失效且 attempt_no 绝不归零
+        conn = open_db(db); inv = invalidate_on_glossary_change(conn, "v2"); set_meta(conn, {"glossary_version": "v2"})
+        a1 = conn.execute("SELECT attempt_no, status FROM items WHERE item_id='u1'").fetchone()
+        conn.close()
+        assert inv == 3 and int(a1["attempt_no"]) == 1 and a1["status"] == "pending"
+        b3 = next_batch(db, 1, None)
+        assert b3["units"][0]["attempt_no"] == 2  # 单调递增阻断旧批
+        in_f.write_text(json.dumps({"job_id": b3["job_id"], "source_sha256": "h1", "batch_id": b3["batch_id"],
+                                    "units": [{"item_id": b3["units"][0]["item_id"], "attempt_no": 2, "tgt_masked": "   "}]}), encoding="utf-8")
         assert commit_batch(db, in_f)["failed"] == 1
-        out_html = tdir / "rep.html"
-        export_html(db, out_html)
+        out_html = tdir / "rep.html"; export_html(db, out_html)
         assert "[QA FAILED]" in out_html.read_text(encoding="utf-8")
-        # V01
-        conn2 = sqlite3.connect(str(db))
-        conn2.execute("UPDATE job_meta SET value='99' WHERE key='manifest_schema_version'")
-        conn2.commit(); conn2.close()
-        try:
-            open_db(db)
-            raise AssertionError("V01 must reject newer schema")
-        except RuntimeError:
-            pass
-    print("OK manifest self-test passed (P0-01/P1-01/P1-10/P1-12..14/L01..03/V01 verified)")
+        conn2 = sqlite3.connect(str(db)); conn2.execute("UPDATE job_meta SET value='99' WHERE key='manifest_schema_version'"); conn2.commit(); conn2.close()
+        try: open_db(db); raise AssertionError("V01 must reject newer schema")
+        except RuntimeError: pass
+    print("OK manifest self-test passed (P0-01/P1-01/P1-10..14/V01 R2 verified)")
     return 0
 
 
@@ -426,25 +423,18 @@ def main() -> int:
         ("export-html", [("--db", {"required": True}), ("--out", {"required": True}), ("--mode", {"choices": ["side-by-side", "stacked"], "default": "side-by-side"})]),
     ):
         sp = sub.add_parser(name)
-        for flag, kw in opts:
-            sp.add_argument(flag, **kw)
+        for flag, kw in opts: sp.add_argument(flag, **kw)
     args = ap.parse_args()
-    if args.self_test:
-        return _run_self_test()
+    if args.self_test: return _run_self_test()
     if args.cmd == "next-batch":
         res = next_batch(Path(args.db), args.limit, Path(args.out) if args.out else None)
-        print(json.dumps({"dispatched": len(res["units"]), "cache_hits": res["cache_hits"], "remaining_pending": res["remaining_pending"]}, ensure_ascii=False))
-    elif args.cmd == "commit":
-        print(json.dumps(commit_batch(Path(args.db), Path(args.in_file)), ensure_ascii=False))
-    elif args.cmd == "status":
-        print(json.dumps(status_funnel(Path(args.db)), ensure_ascii=False, indent=2))
-    elif args.cmd == "recover-running":
-        print(json.dumps(recover_running(Path(args.db)), ensure_ascii=False))
+        print(json.dumps({"dispatched": len(res["units"]), "batch_id": res["batch_id"], "cache_hits": res["cache_hits"], "remaining_pending": res["remaining_pending"]}, ensure_ascii=False))
+    elif args.cmd == "commit": print(json.dumps(commit_batch(Path(args.db), Path(args.in_file)), ensure_ascii=False))
+    elif args.cmd == "status": print(json.dumps(status_funnel(Path(args.db)), ensure_ascii=False, indent=2))
+    elif args.cmd == "recover-running": print(json.dumps(recover_running(Path(args.db)), ensure_ascii=False))
     elif args.cmd == "export-html":
-        export_html(Path(args.db), Path(args.out), mode=args.mode)
-        print(json.dumps({"exported": args.out}, ensure_ascii=False))
-    else:
-        ap.print_help()
+        export_html(Path(args.db), Path(args.out), mode=args.mode); print(json.dumps({"exported": args.out}, ensure_ascii=False))
+    else: ap.print_help()
     return 0
 
 

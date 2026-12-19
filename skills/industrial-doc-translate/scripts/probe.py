@@ -13,6 +13,7 @@ import os
 import platform
 import shutil
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -259,6 +260,41 @@ def inspect_path(target: Path, env: dict) -> list[dict]:
     return items
 
 
+def _assert_safe_out(protected: list[Path], dst: Path) -> None:
+    dst_abs = Path(os.path.abspath(str(dst)))
+    try:
+        dst_res = dst.resolve()
+    except OSError:
+        dst_res = dst_abs
+    for src in protected:
+        src_abs = Path(os.path.abspath(str(src)))
+        try:
+            src_res = src.resolve()
+        except OSError:
+            src_res = src_abs
+        same = (src_abs == dst_abs) or (src_res == dst_res)
+        if not same and src.exists() and dst.exists():
+            try:
+                same = os.path.samefile(src, dst)
+            except OSError:
+                same = False
+        if same:
+            raise RuntimeError(f"安全门禁（P0-01）：禁止将 --out '{dst}' 写回输入文件 '{src}'！")
+
+
+def _atomic_write_text(dst: Path, text: str) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.stem}_", suffix=".tmp", dir=str(dst.parent))
+    tmp_p = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp_p, dst)
+    except Exception:
+        tmp_p.unlink(missing_ok=True)
+        raise
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="环境与文件探查器（纯 Python 标准库零依赖）")
     ap.add_argument("target", nargs="?", help="待探查的文件或目录路径")
@@ -268,19 +304,24 @@ def main() -> int:
 
     env = probe_env()
     report = dict(env)
+    protected: list[Path] = []
     if not args.env_only and args.target:
         t = Path(args.target)
         if not t.exists():
             print(f"✗ 路径不存在：{t}", file=sys.stderr)
             return 2
+        protected.append(t)
+        if args.out:
+            _assert_safe_out(protected, Path(args.out))
         report["files"] = inspect_path(t, env)
         report["file_count"] = len(report["files"])
+        protected.extend(Path(item["file"]) for item in report["files"] if item.get("file"))
 
     text = json.dumps(report, ensure_ascii=False, indent=2)
     if args.out:
         out_p = Path(args.out)
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(text, encoding="utf-8")
+        _assert_safe_out(protected, out_p)
+        _atomic_write_text(out_p, text)
     print(text)
     return 0
 
