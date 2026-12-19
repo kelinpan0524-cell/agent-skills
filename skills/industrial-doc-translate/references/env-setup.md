@@ -23,22 +23,25 @@ bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/probe.py" <输入文
 | **L2 本机推荐主力层（`--setup core`）** | **默认本机电脑推荐安装**（独立 `uv` 虚拟环境，不污染全局 Python） | `lxml`、`pymupdf`、`pdfplumber`、`pikepdf`、`pypdfium2`、`openpyxl`、`python-docx`、`docxtpl`、`pillow`、`opencv-python-headless`、`rapidocr`、`onnxruntime`、`pyyaml`、`httpx`、`openai` | Word/Excel 手术级保真回填（护 `DISPIMG`/`richData`/`mc:Ignorable`/`w:sdt`）与独立 `.xlsx` 对照表、PDF 风险抽样/邻行防误擦试排/字体子集化、本机 RapidOCR 工程图三件套与无损 PNG/RGBA 原位替字 |
 | **L3 本机高阶可选层（`--setup pro`）** | 有复杂多栏 PDF、百页双语手册、扫描合并表或老 `.doc/.xls` / Office 转 PDF 需求时按需安装 | `pdf2zh-next`（BabelDOC）、`typst`、`docling`、`libreoffice` | 多栏数字 PDF 高保真直翻、百页手册 Typst 秒级双语编译（缺 `typst` 自动回退 `chrome`）、复杂扫描合并表解析、老格式升格与 `--verify-libreoffice` 隔离转 PDF 验真 |
 
-## 三、他人拿到技能后的按需配置命令
+## 三、首次使用交互引导与按需组件勾选（v1.1.0）
 
-1. **只用基础功能 / 云电脑环境**：无需安装任何依赖，直接通过 `doctor.sh run` 运行即可。
-2. **安装本机推荐核心环境（独立隔离在 `$HOME/.local/share/industrial-doc-translate/.venv`）**：
+任何人首次在自己电脑或豆包云电脑上调用本技能时，Agent 应先跑只读体检 `bash "$SKILL_DIR/scripts/doctor.sh" --first-run-check`：
+
+1. **自动识别宿主环境**：区分 `cloud_desktop`（豆包云电脑/容器，默认推荐 `minimal` 零安装）与 `local_desktop`（本机 Mac/PC，内存 ≥12G 默认推荐 `core-lite + ocr`，<12G 默认推荐 `core-lite`）。
+2. **用大白话展示可选组件表让用户按需勾选**（已安装的自动标绿跳过，未选的大件绝不强装）：
+   - `minimal`（0 MB）：豆包云电脑默认，零下载，直接用标准库 + 豆包原生识图 + HTML/Chrome 排版。
+   - `core-lite`（~90 MB）：独立 `.venv` 高保真回填 Word/Excel/PDF（兼容无 `uv` 机器自动退回 `python3 -m venv`）。
+   - `ocr`（~150 MB）：本机离线 RapidOCR（纯离线识图/工程图三件套；若走豆包视觉识图可不装）。
+   - `libreoffice`（~600 MB）：老 `.doc/.xls` 升格与 `--verify-libreoffice` 验真。
+   - `babeldoc`（~200 MB）/ `typst`（~40 MB）/ `docling`（~1.5 GB，仅 16G+ 本机推荐）：按单个需求自由勾选。
+3. **保存首启偏好不重复打扰**：执行对应安装命令后自动写入 `$HOME/.local/share/industrial-doc-translate/.setup_profile.json`，下次直接开翻；日后遇到新文件类型需补装某组件时，再跑单组件命令即可：
 
 ```bash
-bash "$SKILL_DIR/scripts/doctor.sh" --setup core
-```
-
-3. **按需补装高阶可选工具**（可挑单个装，也可 `--setup pro` / `--setup all` 一键装齐；任一步安装失败立即返回非零退出码）：
-
-```bash
-uv tool install --python 3.12 pdf2zh-next   # 复杂多栏 PDF 原样直翻（BabelDOC）
-brew install typst                           # 百页手册秒级双语排版（macOS）
-uv tool install --python 3.12 docling        # 复杂扫描 PDF 合并表解析（体积较大）
-brew install --cask libreoffice              # 老格式 .doc/.xls 转换与 Word/Excel 转 PDF 验真
+bash "$SKILL_DIR/scripts/doctor.sh" --setup minimal                                    # 豆包云电脑/零安装
+bash "$SKILL_DIR/scripts/doctor.sh" --setup core-lite                                  # 轻量高保真（无离线OCR）
+bash "$SKILL_DIR/scripts/doctor.sh" --setup core                                       # 本机推荐（core-lite + ocr）
+bash "$SKILL_DIR/scripts/doctor.sh" --setup custom --components core-lite,libreoffice  # 按需任意组合
+bash "$SKILL_DIR/scripts/doctor.sh" --setup ocr                                        # 日后单独补装离线 OCR
 ```
 
 ## 四、云电脑 Fallback 降级、版本与字体注意

@@ -1,7 +1,7 @@
 ---
 name: industrial-doc-translate
 description: 细分行业通用多格式翻译：面向汽配与制造业术语，支持表格、文档、PDF 与图片原样直翻、美化重排及双语对照，默认本机满血、支持云电脑轻量兜底，含自动询问、断点续传与语义质检。
-version: 1.0.0
+version: 1.1.0
 author: Kelin Pan (kelinpan0524-cell), Antigravity
 license: MIT
 platforms: [macos, linux, windows]
@@ -24,20 +24,31 @@ metadata:
 
 不适用：纯聊天短句随手翻（直接对话即可）；需要脱敏/隐去真实客户名（先走 `contract-redact`）；RTL 语种专业排版。
 
-## Prerequisites
+## Prerequisites（首次使用智能引导，组件全部可选）
 
-1. **先做 1 秒环境体检**（只读，自动识别本机满血工具链或云电脑基础底座）：
-
-```bash
-bash "$SKILL_DIR/scripts/doctor.sh"
-```
-
-2. **首次在本机使用时按需装环境**（独立虚拟环境，详见 [按需环境配置](references/env-setup.md)）：
+1. **先做 1 秒环境与首启体检**（只读，自动区分本机电脑 vs 豆包云电脑/受限容器，并列出已装与可选组件）：
 
 ```bash
-bash "$SKILL_DIR/scripts/doctor.sh" --setup core   # 推荐：uv Python 3.12（lxml/PyMuPDF/openpyxl/RapidOCR 等）
-bash "$SKILL_DIR/scripts/doctor.sh" --setup pro    # 可选：BabelDOC / Typst / Docling / LibreOffice
+bash "$SKILL_DIR/scripts/doctor.sh" --first-run-check
 ```
+
+2. **首次使用按环境弹出“可选组件菜单”让用户勾选**（当 `is_first_run: true` 时，**先问用户再装，绝不静默下载大包**；选完写入 `.setup_profile.json`，后续不再打扰）：
+   - **豆包云电脑 / 受限容器（默认推荐 `minimal`）**：零安装秒用（纯 Python 标准库 + 豆包原生识图 + HTML/Chrome 排版）；仅当要高保真原位写回 `.docx/.xlsx` 时才按需选 `core-lite`（~90MB），**默认不装** RapidOCR / LibreOffice / Docling。
+   - **本机电脑 macOS / Windows / Linux（默认推荐 `core-lite` 或 `core`）**：
+     - `core-lite`（~90MB，推荐）：独立 `.venv` + Word/Excel/PDF 高保真原位回填（不污染系统 Python，无 `uv` 自动回退 `python3 -m venv`）
+     - `ocr`（~150MB，可选）：本机离线 RapidOCR（若已用豆包视觉识图可不装）
+     - `libreoffice`（~600MB，可选）：老版 `.doc/.xls` 升格与转 PDF 验真
+     - `babeldoc` / `typst`（可选）：复杂多栏 PDF 直翻 / 百页双语手册秒级编译
+     - `docling`（~1.5GB，大件可选，仅 16G+ 本机建议）：超复杂扫描合并表解析
+
+```bash
+bash "$SKILL_DIR/scripts/doctor.sh" --setup minimal                                # 云电脑/零安装模式
+bash "$SKILL_DIR/scripts/doctor.sh" --setup core-lite                              # 轻量高保真核心（不含离线OCR）
+bash "$SKILL_DIR/scripts/doctor.sh" --setup core                                   # 推荐本机全能（core-lite + 离线OCR）
+bash "$SKILL_DIR/scripts/doctor.sh" --setup custom --components core-lite,typst    # 按用户勾选自由组合
+```
+
+> **大文件多页 PDF 与多图批量处理须知**：多页大 PDF 一律先走 `probe.py` 评估页数与扫描页占比，再按 `--pages preview-risk` 或分段页码（每批 5–8 页）配合 SQLite 清单断点续跑；多张图片一起发时按 **2–3 张并发分批识图**，逐页清理中间大图避免爆内存或单轮超时。详见 [按需环境配置](references/env-setup.md)。
 
 ## Procedure（5 步闭环）
 
