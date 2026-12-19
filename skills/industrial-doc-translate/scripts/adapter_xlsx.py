@@ -13,12 +13,14 @@ MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 STR_LIT_RE = re.compile(r'"(?:""|[^"])*"')
 DYNAMIC_RE = re.compile(r"\b(?:INDIRECT|OFFSET)\s*\(|\[[^\]]+\]|#REF!", re.IGNORECASE)
 _SH = r"(?:(?P<sh>'[^']+'|\w+)!)?"
-CELL_REF_RE = re.compile(rf"(?<!\w){_SH}(?P<ac1>\$?)(?P<c1>[A-Z]{{1,3}})(?P<ar1>\$?)(?P<r1>\d+)(?::(?P<ac2>\$?)(?P<c2>[A-Z]{{1,3}})(?P<ar2>\$?)(?P<r2>\d+))?(?![\w(])")
-WHOLE_COL_RE = re.compile(rf"(?<!\w){_SH}(?P<ac1>\$?)(?P<c1>[A-Z]{{1,3}}):(?P<ac2>\$?)(?P<c2>[A-Z]{{1,3}})(?!\w)")
+MAX_EXCEL_COL, MAX_EXCEL_ROW = 16384, 1048576
+CELL_REF_RE = re.compile(rf"(?<!\w){_SH}(?P<ac1>\$?)(?P<c1>[A-Z]{{1,3}})(?P<ar1>\$?)(?P<r1>\d+)(?::(?P<ac2>\$?)(?P<c2>[A-Z]{{1,3}})(?P<ar2>\$?)(?P<r2>\d+))?(?![\w(])", re.IGNORECASE)
+WHOLE_COL_RE = re.compile(rf"(?<!\w){_SH}(?P<ac1>\$?)(?P<c1>[A-Z]{{1,3}}):(?P<ac2>\$?)(?P<c2>[A-Z]{{1,3}})(?!\w)", re.IGNORECASE)
 WHOLE_ROW_RE = re.compile(rf"(?<!\w){_SH}(?P<ar1>\$?)(?P<r1>\d+):(?P<ar2>\$?)(?P<r2>\d+)(?!\w)")
 QUAL_NAME_RE = re.compile(r"(?<!\w)(?P<sh>'[^']+'|\w+)!(?P<nm>[^\W\d][\w.]*)(?![\w(!$])")
-CELL_LIKE_RE = re.compile(r"^[A-Za-z]{1,3}\d+$")
+CELL_LIKE_RE = re.compile(r"^([A-Za-z]{1,3})(\d+)$")
 COL_LIKE_RE = re.compile(r"^[A-Za-z]{1,3}$")
+COL_RANGE_TAIL_RE = re.compile(r":\$?([A-Za-z]{1,3})(?!\w)")
 DISPIMG_RE = re.compile(r'DISPIMG\s*\(\s*"([^"]+)"')
 PURE_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9\-_/.]{2,}$")
 
@@ -44,6 +46,13 @@ def split_coord(coord: str) -> tuple[str, int]:
 def visual_width(text: str) -> float:
     return max(sum(2.0 if unicodedata.east_asian_width(c) in ("W", "F") else 1.0 for c in ln) for ln in (text.splitlines() or [""]))
 
+def _is_valid_cell(tok: str) -> bool:
+    m = CELL_LIKE_RE.fullmatch(tok)
+    return bool(m) and 1 <= col_to_idx(m.group(1)) <= MAX_EXCEL_COL and 1 <= int(m.group(2)) <= MAX_EXCEL_ROW
+
+def _is_valid_col(tok: str) -> bool:
+    return bool(COL_LIKE_RE.fullmatch(tok)) and 1 <= col_to_idx(tok) <= MAX_EXCEL_COL
+
 def _parse_formula_deps(
     formula: str, default_sheet: str, defined_names: list[tuple[str, str | None, str]],
     dep_cells: set, dep_cols: set, dep_rows: set, csh=(0, 0), rsh=(0, 0), visited: frozenset = frozenset(),
@@ -54,8 +63,10 @@ def _parse_formula_deps(
     for m in CELL_REF_RE.finditer(clean):
         sh = _split_sh(m, default_sheet)
         c1i, r1i, ac1, ar1 = col_to_idx(m.group("c1")), int(m.group("r1")), bool(m.group("ac1")), bool(m.group("ar1"))
+        if c1i > MAX_EXCEL_COL or not (1 <= r1i <= MAX_EXCEL_ROW): continue
         if m.group("c2") and m.group("r2"):
             c2i, r2i, ac2, ar2 = col_to_idx(m.group("c2")), int(m.group("r2")), bool(m.group("ac2")), bool(m.group("ar2"))
+            if c2i > MAX_EXCEL_COL or not (1 <= r2i <= MAX_EXCEL_ROW): continue
             lc, hc = max(1, min(c1i + (0 if ac1 else dc0), c2i + (0 if ac2 else dc0))), max(1, max(c1i + (0 if ac1 else dc1), c2i + (0 if ac2 else dc1)))
             lr, hr = max(1, min(r1i + (0 if ar1 else dr0), r2i + (0 if ar2 else dr0))), max(1, max(r1i + (0 if ar1 else dr1), r2i + (0 if ar2 else dr1)))
         else:
@@ -68,17 +79,21 @@ def _parse_formula_deps(
         else: dep_cols.add((sh, lc, hc))
     for m in WHOLE_COL_RE.finditer(clean):
         sh, c1i, c2i = _split_sh(m, default_sheet), col_to_idx(m.group("c1")), col_to_idx(m.group("c2"))
+        if c1i > MAX_EXCEL_COL or c2i > MAX_EXCEL_COL: continue
         dep_cols.add((sh, max(1, min(c1i + (0 if m.group("ac1") else dc0), c2i + (0 if m.group("ac2") else dc0))),
                       max(1, max(c1i + (0 if m.group("ac1") else dc1), c2i + (0 if m.group("ac2") else dc1)))))
     for m in WHOLE_ROW_RE.finditer(clean):
         sh, r1i, r2i = _split_sh(m, default_sheet), int(m.group("r1")), int(m.group("r2"))
+        if not (1 <= r1i <= MAX_EXCEL_ROW and 1 <= r2i <= MAX_EXCEL_ROW): continue
         dep_rows.add((sh, max(1, min(r1i + (0 if m.group("ar1") else dr0), r2i + (0 if m.group("ar2") else dr0))),
                       max(1, max(r1i + (0 if m.group("ar1") else dr1), r2i + (0 if m.group("ar2") else dr1)))))
-    # 跨表显式命名范围（支持俄/德/西/中/英 Unicode 名称如 Data!Статус；无法解析则保守判定动态不安全）
+    # 跨表显式命名范围（支持俄/德/西/中/英 Unicode 名称如 Data!Статус / Data!Zug1；仅跳过合法 Excel 坐标）
     for m in QUAL_NAME_RE.finditer(clean):
         sh, nm = m.group("sh").strip("'"), m.group("nm")
-        if CELL_LIKE_RE.fullmatch(nm) or (m.end() < len(clean) and clean[m.end()] == ":" and COL_LIKE_RE.fullmatch(nm)):
-            continue
+        if _is_valid_cell(nm): continue
+        if m.end() < len(clean) and clean[m.end()] == ":" and _is_valid_col(nm):
+            rm = COL_RANGE_TAIL_RE.match(clean, m.end())
+            if rm and _is_valid_col(rm.group(1)): continue
         nm_low, sh_low = nm.lower(), sh.lower()
         hit = next(((sc, e) for n, sc, e in defined_names if n == nm_low and sc is not None and sc.lower() == sh_low), None)
         if hit is None: hit = next(((sh, e) for n, sc, e in defined_names if n == nm_low and sc is None), None)
@@ -262,8 +277,11 @@ def extract_xlsx(xlsx_path: Path, db_path: Path, pack_paths: list[Path], target_
     with zipfile.ZipFile(xlsx_path, "r") as zf:
         sst = _read_shared_strings(zf)
         sheet_xmls, dep_cells, dep_cols, dep_rows, dyn = _scan_workbook_formulas(zf)
+        dep_cells_l = {(ds.lower(), rc.upper()) for ds, rc in dep_cells}
+        dep_cols_l = [(ds.lower(), c1, c2) for ds, c1, c2 in dep_cols]
+        dep_rows_l = [(ds.lower(), r1, r2) for ds, r1, r2 in dep_rows]
         for s_name, _sp, ws in sheet_xmls:
-            col_h: dict[str, str] = {}
+            col_h, s_low = {}, s_name.lower()
             for row in (e for e in ws.iter() if _local(e.tag) == "row"):
                 r_num = int(row.attrib.get("r", "0"))
                 for c in (e for e in row if _local(e.tag) == "c"):
@@ -281,9 +299,9 @@ def extract_xlsx(xlsx_path: Path, db_path: Path, pack_paths: list[Path], target_
                     if not text.strip(): continue
                     if eff_r == 1: col_h[col_let] = text.strip()
                     hdr = col_h.get(col_let, ""); role = "header" if eff_r == 1 else (hdr or f"col_{col_let}"); loc = f"{s_name}!{coord}"
-                    in_dep = ((s_name, coord) in dep_cells
-                              or any(ds == s_name and c1 <= col_i <= c2 for ds, c1, c2 in dep_cols)
-                              or any(ds == s_name and r1 <= eff_r <= r2 for ds, r1, r2 in dep_rows))
+                    in_dep = ((s_low, coord.upper()) in dep_cells_l
+                              or any(ds == s_low and c1 <= col_i <= c2 for ds, c1, c2 in dep_cols_l)
+                              or any(ds == s_low and r1 <= eff_r <= r2 for ds, r1, r2 in dep_rows_l))
                     if in_dep:
                         tr, reason = 0, "formula_dependency_protected"
                         stats["preserved_formula_dep"] += 1

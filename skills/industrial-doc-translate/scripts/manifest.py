@@ -64,7 +64,7 @@ def _guard_db_output(out_path: Path, db_path: Path, meta: dict[str, str]) -> lis
     sf, src_hash = meta.get("source_file", "").strip(), meta.get("source_sha256", "").strip()
     if sf:
         sf_p = Path(sf); protected.append(sf_p)
-        if not sf_p.is_absolute() and not sf_p.exists() and dst.exists():
+        if not sf_p.is_absolute() and dst.exists():
             raise RuntimeError(f"安全红线（P0-01）：源路径 '{sf}' 为不可定位相对路径，禁止覆盖已存在文件 {dst}！")
     for p in protected: assert_safe_output_path(p, dst)
     if src_hash and dst.is_file() and _sha256_file(dst) == src_hash:

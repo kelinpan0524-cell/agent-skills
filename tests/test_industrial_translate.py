@@ -184,13 +184,14 @@ def _test_codex_adversarial(t: Path, env: dict) -> None:
                 fn(); raise AssertionError("P0-01 after chdir must reject overwriting source")
             except RuntimeError:
                 pass
-        # 模拟旧库残留相对路径 source_file='spec.xlsx'（无法定位相对路径 + SHA-256 命中双重拦死）
+        # 模拟旧库残留相对路径 source_file='spec.xlsx'（即使当前目录恰有同名诱饵文件且原件已改导致 SHA 变化，也必须拒写）
+        (cd_b / "spec.xlsx").write_bytes(b"decoy-same-name")
         conn_rel = mf.open_db(rel_db)
-        mf.set_meta(conn_rel, {"source_file": "spec.xlsx"})
+        mf.set_meta(conn_rel, {"source_file": "spec.xlsx", "source_sha256": "0" * 64})
         conn_rel.close()
         for fn in (lambda: mf.next_batch(rel_db, 1, rel_src), lambda: mf.export_html(rel_db, rel_src)):
             try:
-                fn(); raise AssertionError("P0-01 legacy relative source_file after chdir must reject")
+                fn(); raise AssertionError("P0-01 legacy relative source_file with decoy + drifted sha must reject")
             except RuntimeError:
                 pass
     finally:
@@ -292,6 +293,44 @@ def _test_codex_adversarial(t: Path, env: dict) -> None:
                 raw = raw.replace("Data!Статус", "Data!Неизвестно")
             zout.writestr(info, raw.encode("utf-8"))
     assert ax.extract_xlsx(f_ru_miss, t / "cross_ru_miss.sqlite", PACKS, "en", {})["unsafe_dynamic_formulas"] is True
+    # P1-02 (R4): 超过 XFD 列的德语局部命名范围 Data!Zug1 + 小写跨表坐标 data!a1 / Data!a:a 均须保护 Data!A1
+    f_de_dn = t / "cross_local_zug1.xlsx"
+    with zipfile.ZipFile(f_xname, "r") as zin, zipfile.ZipFile(f_de_dn, "w", zipfile.ZIP_DEFLATED) as zout:
+        for info in zin.infolist():
+            raw = zin.read(info.filename).decode("utf-8")
+            if info.filename in ("xl/workbook.xml", "xl/worksheets/sheet1.xml"):
+                raw = raw.replace("Status", "Zug1")
+            zout.writestr(info, raw.encode("utf-8"))
+    db_de_dn = t / "cross_zug1.sqlite"
+    st_de_dn = ax.extract_xlsx(f_de_dn, db_de_dn, PACKS, "en", {})
+    assert st_de_dn["unsafe_dynamic_formulas"] is False and st_de_dn["preserved_formula_dep"] == 1
+    conn_de = mf.open_db(db_de_dn)
+    de_rows = {r["locator"]: dict(r) for r in conn_de.execute("SELECT * FROM items").fetchall()}
+    conn_de.close()
+    assert de_rows["Data!A1"]["translatable"] == 0 and de_rows["Data!B1"]["translatable"] == 1
+    f_de_miss = t / "cross_zug9_missing.xlsx"
+    with zipfile.ZipFile(f_de_dn, "r") as zin, zipfile.ZipFile(f_de_miss, "w", zipfile.ZIP_DEFLATED) as zout:
+        for info in zin.infolist():
+            raw = zin.read(info.filename).decode("utf-8")
+            if info.filename == "xl/worksheets/sheet1.xml":
+                raw = raw.replace("Data!Zug1", "Data!Zug9")
+            zout.writestr(info, raw.encode("utf-8"))
+    assert ax.extract_xlsx(f_de_miss, t / "cross_zug9.sqlite", PACKS, "en", {})["unsafe_dynamic_formulas"] is True
+    for tag, ref_expr in (("low_cell", "data!a1"), ("low_col", "Data!a:a")):
+        f_low = t / f"cross_{tag}.xlsx"
+        with zipfile.ZipFile(f_xname, "r") as zin, zipfile.ZipFile(f_low, "w", zipfile.ZIP_DEFLATED) as zout:
+            for info in zin.infolist():
+                raw = zin.read(info.filename).decode("utf-8")
+                if info.filename == "xl/worksheets/sheet1.xml":
+                    raw = raw.replace("Data!Status", ref_expr)
+                zout.writestr(info, raw.encode("utf-8"))
+        db_low = t / f"cross_{tag}.sqlite"
+        st_low = ax.extract_xlsx(f_low, db_low, PACKS, "en", {})
+        assert st_low["unsafe_dynamic_formulas"] is False and st_low["preserved_formula_dep"] == 1, f"P1-02 {tag}: {st_low}"
+        conn_low = mf.open_db(db_low)
+        low_rows = {r["locator"]: dict(r) for r in conn_low.execute("SELECT * FROM items").fetchall()}
+        conn_low.close()
+        assert low_rows["Data!A1"]["translatable"] == 0 and low_rows["Data!B1"]["translatable"] == 1
 
     # P1-03: Excel 365 metadata.xml 损坏 rvb i="bad" 与缺失 rvb 必须报 BROKEN_RICHDATA_PTR，绝不静默归入 verified
     f_bad_rvb = t / "bad_rvb.xlsx"
@@ -353,7 +392,17 @@ def _test_codex_adversarial(t: Path, env: dict) -> None:
         ("扭矩 85 ±5 N·m", "Torque 58 ±5 N·m"),
     ):
         assert gqa.run_semantic_qa(bad_s, bad_s, bad_t, bad_t, {}, [], eng)["status"] == "failed", f"P1-09 failed to block {bad_s!r}->{bad_t!r}"
-    # Word 加粗 <5 mm、NBSP/NNBSP 负号、空样式壳 <r id="1"></r>、零宽 <r id="1">\u200b</r>、仅剩保护编码 禁止使用 EPDM -> <x id="P1"/>
+    # P1-12 (R4): 不可见填充符 U+3164/U+2800 拦截 + "禁止使用 EPDM 5 mm" -> "<x id='P1'/> 5 mm" 拦截 + 纯量词 "5毫米"->"5 mm" 放行
+    for inv in ("\u3164", '<r id="1">\u3164</r>', "\u2800"):
+        assert gqa.run_semantic_qa("危险警告", "危险警告", inv, inv, {}, [], eng)["status"] == "failed", f"P1-12 failed to block {inv!r}"
+    m_e5, d_e5 = eng.mask_dnt("禁止使用 EPDM 5 mm")
+    qa_e5_bad = gqa.run_semantic_qa("禁止使用 EPDM 5 mm", m_e5, '<x id="P1"/> 5 mm', "EPDM 5 mm", d_e5, [], eng)
+    assert qa_e5_bad["status"] == "failed" and any("missing_translatable_body" in b for b in qa_e5_bad["blockers"]), f"P1-12 EPDM 5 mm: {qa_e5_bad}"
+    assert gqa.run_semantic_qa("禁止使用 EPDM 5 mm", m_e5, 'Do not use <x id="P1"/> 5 mm', "Do not use EPDM 5 mm", d_e5, [], eng)["status"] == "pass"
+    assert gqa.run_semantic_qa("长度 5 mm", "长度 5 mm", "5 mm", "5 mm", {}, [], eng)["status"] == "failed"
+    assert gqa.has_translatable_body("5毫米") is False and gqa.has_translatable_body("5 mm") is False
+    assert gqa.run_semantic_qa("5 mm", "5 mm", "5 mm", "5 mm", {}, [], eng)["status"] == "pass"
+    # Word 加粗 <5 mm、NBSP/NNBSP 负号、空样式壳/零宽 U+200B/填充符 U+3164、仅剩保护编码(+量词)
     f_wqa = t / "p1_09_12_word.docx"
     _make_simple_docx(f_wqa, (
         '<w:p><w:r><w:t>厚度 </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>&lt;5 mm</w:t></w:r></w:p>'
@@ -361,6 +410,8 @@ def _test_codex_adversarial(t: Path, env: dict) -> None:
         '<w:p><w:r><w:t>温度 \u2212\u00a040 °C</w:t></w:r></w:p>'
         '<w:p><w:r><w:t>温度 \u2212\u202f40 °C</w:t></w:r></w:p>'
         '<w:p><w:r><w:t>禁止使用 EPDM</w:t></w:r></w:p>'
+        '<w:p><w:r><w:t>禁止使用 EPDM 5 mm</w:t></w:r></w:p>'
+        '<w:p><w:r><w:t>高压警告</w:t></w:r></w:p>'
     ))
     db_wqa = t / "wqa.sqlite"
     ad.extract_docx(f_wqa, db_wqa, ALL_PACKS, "en", {})
@@ -370,20 +421,24 @@ def _test_codex_adversarial(t: Path, env: dict) -> None:
     wbad_units = []
     for u in bw["units"]:
         sm = u["src_masked"]
-        if "5 mm" in sm: tm = 'Thickness <r id="1">&gt;5 mm</r>'
+        if "禁止使用" in sm and "5 mm" in sm: tm = '<x id="P1"/> 5 mm'
+        elif "5 mm" in sm: tm = 'Thickness <r id="1">&gt;5 mm</r>'
         elif "危险" in sm: tm = '<r id="1">\u200b</r>'
+        elif "高压警告" in sm: tm = "\u3164"
         elif "40 °C" in sm: tm = "Temperature 40 °C"
         elif "禁止使用" in sm: tm = '<x id="P1"/>'
         else: tm = ""
         wbad_units.append({"item_id": u["item_id"], "attempt_no": u["attempt_no"], "tgt_masked": tm})
     wbad_j.write_text(json.dumps(_batch_payload(bw, wbad_units)), encoding="utf-8")
-    assert mf.commit_batch(db_wqa, wbad_j)["failed"] == 5, "P1-09 (bold/NBSP/NNBSP) & P1-12 (U+200B/DNT-only) must ALL 5 be blocked!"
+    assert mf.commit_batch(db_wqa, wbad_j)["failed"] == 7, "P1-09 & P1-12 (U+200B/U+3164/DNT+unit) must ALL 7 be blocked!"
     if env["unlocked"]["L2_ooxml_lxml_inplace"]:
-        # 纵深防御：即使强行注入 U+200B 空壳或仅剩 EPDM 为 done，apply_docx 也绝不清空原段落或丢失禁止指令！
+        # 纵深防御：即使强行注入 U+200B/U+3164 空壳或仅剩 EPDM / EPDM 5 mm 为 done，apply_docx 也绝不覆写原段落！
         conn_w = mf.open_db(db_wqa)
         conn_w.execute("UPDATE items SET status='done', tgt_masked='<r id=\"1\">\u200b</r>', tgt_text='<r id=\"1\">\u200b</r>' WHERE src_text LIKE '%危险%'")
-        conn_w.execute("UPDATE items SET status='done', tgt_masked='<x id=\"P1\"/>', tgt_text='EPDM' WHERE src_text LIKE '%禁止使用%'")
-        conn_w.execute("UPDATE items SET status='retry' WHERE src_text LIKE '%5 mm%'")
+        conn_w.execute("UPDATE items SET status='done', tgt_masked='\u3164', tgt_text='\u3164' WHERE src_text='高压警告'")
+        conn_w.execute("UPDATE items SET status='done', tgt_masked='<x id=\"P1\"/>', tgt_text='EPDM' WHERE src_text='禁止使用 EPDM'")
+        conn_w.execute("UPDATE items SET status='done', tgt_masked='<x id=\"P1\"/> 5 mm', tgt_text='EPDM 5 mm' WHERE src_text='禁止使用 EPDM 5 mm'")
+        conn_w.execute("UPDATE items SET status='retry' WHERE src_text LIKE '%厚度%'")
         conn_w.commit(); conn_w.close()
         bw2 = mf.next_batch(db_wqa, 10, None)
         wgood_j = t / "wqa_good.json"
@@ -394,10 +449,10 @@ def _test_codex_adversarial(t: Path, env: dict) -> None:
         out_wqa = t / "wqa_out.docx"
         ap_wqa = ad.apply_docx(f_wqa, db_wqa, out_wqa)
         skip_reasons = {s["reason"] for s in ap_wqa["skipped"]}
-        assert "empty_visible_translation" in skip_reasons and "missing_translatable_body" in skip_reasons, f"P1-12 defense-in-depth skipped={ap_wqa['skipped']}"
+        assert "empty_visible_translation" in skip_reasons and "missing_translatable_body" in skip_reasons and len(ap_wqa["skipped"]) == 4, f"P1-12 defense-in-depth skipped={ap_wqa['skipped']}"
         with zipfile.ZipFile(out_wqa, "r") as zf:
             dxml_w = zf.read("word/document.xml").decode("utf-8")
-            assert "Thickness" in dxml_w and "&lt;5 mm" in dxml_w and "注意事项" in dxml_w and "危险" in dxml_w and "禁止使用 EPDM" in dxml_w
+            assert "Thickness" in dxml_w and "&lt;5 mm" in dxml_w and "注意事项" in dxml_w and "危险" in dxml_w and "高压警告" in dxml_w and "禁止使用 EPDM" in dxml_w and "禁止使用 EPDM 5 mm" in dxml_w
 
     m_epdm, d_epdm = eng.mask_dnt("选用EPDM材料")
     assert "EPDM" in d_epdm.values()

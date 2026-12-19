@@ -26,6 +26,15 @@ QUANT_RE = re.compile(
     rf"(?:\s*(?:±|\+/-)\s*(?P<tol>\d+(?:\.\d+)?)|\s*[~\-–]\s*(?P<hi_sign>[+\-])?[ \t]*(?P<hi>\d+(?:\.\d+)?))?"
     rf"\s*(?P<unit>{UNIT_PATTERN})?"
 )
+INVISIBLE_FILLERS = frozenset("\u034f\u115f\u1160\u17b4\u17b5\u180e\u2800\u3164\uffa0")
+UNIT_BODY_EXTRA = r"(?:毫米|微米|厘米|米|牛·?米|牛米|千牛|牛|兆帕|千帕|帕|小时|分钟|秒|千克|公斤|克|摄氏度|安|伏|瓦|欧|巴|升|毫升|件|个|套|мм|см|м|Н·м|кН|Н|МПа|кПа|Па|ч|мин|с|кг|г|Std\.?|hours?|minutes?|seconds?|millimet(?:er|re)s?|centimet(?:er|re)s?|met(?:er|re)s?|kilograms?|grams?|min|ms|s|bar|psi|dB|kHz|Hz|mV|V|mA|A|kW|W|mL|L|µm|°F|pcs|pc|sets?|ea|шт\.?|Stk\.?)"
+BODY_QUANT_RE = re.compile(
+    rf"(?P<comp>>=|<=|≥|≤|≧|≦|±|\+/-|<|>)?"
+    rf"(?:\s*(?P<diam>[{DIAMETER_CHARS}]))?\s*"
+    rf"(?P<sign>(?<![A-Za-z0-9.])[+\-](?=[ \t]*\d))?[ \t]*(?P<num>{NUM_BODY})"
+    rf"(?:\s*(?:±|\+/-)\s*(?P<tol>\d+(?:\.\d+)?)|\s*[~\-–]\s*(?P<hi_sign>[+\-])?[ \t]*(?P<hi>\d+(?:\.\d+)?))?"
+    rf"\s*(?:{UNIT_PATTERN}|{UNIT_BODY_EXTRA}(?![A-Za-z\u0400-\u04ff]))(?:\s*/\s*(?:{UNIT_ALPHA}|{UNIT_BODY_EXTRA}(?![A-Za-z\u0400-\u04ff])))?"
+)
 XML_TAG_RE = re.compile(r"</?[rx]\b[^>]*>")
 X_PLACEHOLDER_RE = re.compile(r"<\s*x\s+id\s*=\s*['\"][^'\"]+['\"]\s*/\s*>")
 UNICODE_WS_RE = re.compile(r"[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\t]+")
@@ -171,19 +180,24 @@ def extract_visible_text(text: str) -> str:
 
 
 def strip_invisible(text: str) -> str:
-    """P1-12: 剔除所有 Unicode 格式控制字符（Cf，如 U+200B/U+200C/U+200D/U+FEFF/U+2060/U+00AD）与空白。"""
+    """P1-12: 剔除空白、Unicode 控制/格式字符（Cf/Cc）及不可见占位填充符（如 U+3164/U+2800/U+FFA0）。"""
     if not text:
         return ""
-    return "".join(ch for ch in text if not ch.isspace() and unicodedata.category(ch) != "Cf")
+    return "".join(
+        ch for ch in text
+        if not ch.isspace() and ch not in INVISIBLE_FILLERS and unicodedata.category(ch) not in ("Cf", "Cc")
+    )
 
 
 def has_translatable_body(masked_text: str, dnt_values: list[str] | None = None) -> bool:
-    """P1-12: 剥离 <r> 标签、<x id/> 占位符、受保护编码及不可见字符后，检查是否仍有真实字母/汉字正文。"""
+    """P1-12: 剥离 <r> 标签、<x id/> 占位符、受保护编码、数值+工程单位及不可见填充符后，检查是否仍有真实字母/汉字正文。"""
     if not masked_text:
         return False
     body = extract_visible_text(X_PLACEHOLDER_RE.sub(" ", masked_text))
     for val in sorted((v for v in (dnt_values or []) if v), key=len, reverse=True):
         body = body.replace(val, " ")
+    body = LEADING_ENDASH_RE.sub("-", UNICODE_WS_RE.sub(" ", body).translate(UNICODE_MINUS_TRANS))
+    body = BODY_QUANT_RE.sub(" ", body)
     return any(ch.isalpha() for ch in strip_invisible(body))
 
 
