@@ -1,5 +1,5 @@
 {
-  "updated": "2026-11-22",
+  "updated": "2026-12-19",
   "skills": [
     {
       "name": "contract-redact",
@@ -15,6 +15,20 @@
         "contract-redact"
       ],
       "entry": "skills/contract-redact/SKILL.md"
+    },
+    {
+      "name": "industrial-doc-translate",
+      "description": "细分行业通用多格式翻译：面向汽配与制造业术语，支持表格、文档、PDF 与图片原样直翻、美化重排及双语对照，默认本机满血、支持云电脑轻量兜底，含自动询问、断点续传与语义质检。",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows"
+      ],
+      "kind": "tool",
+      "requires": [
+        "python3"
+      ],
+      "entry": "skills/industrial-doc-translate/SKILL.md"
     },
     {
       "name": "server-audit",

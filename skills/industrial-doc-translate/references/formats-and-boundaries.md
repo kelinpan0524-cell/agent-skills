@@ -1,0 +1,47 @@
+# 多格式与图片安全边界
+
+所有格式以**“绝不覆写原件、绝不静默算错数据、绝不篡改零件外形与公差、绝不放行 QA 失败译文”**为最高原则。官方支持 **中文（`zh`）、英文（`en`）、德语（`de`）、西班牙语（`es`）、俄语（`ru`）5 语种（全 LTR）**。
+
+所有输出入口统一调用 `manifest.assert_safe_output_path`（拦截相对路径、软链/硬链指向原件）并先写临时副本、验收通过后再 `os.replace` 交付；一任务库严格只对应一源文件（`assert_single_source`），所有查询限定 `file_hash` 与状态白名单 `('done', 'needs_review')`。
+
+## 一、Excel（`.xlsx`，`adapter_xlsx.py`）
+
+1. **逐格建单，严禁按 `sharedStrings.xml` 暴力去重**：
+   - **公式静默算错防护**：`extract` 自动扫描直接引用、范围引用、整行/整列引用（`A:A`、`2:5`）、`<definedNames>` 命名范围与共享公式依赖，受引用格标 `formula_dependency_protected`；遇无法静态确定目标的跨表动态引用（`INDIRECT`/`OFFSET`），标记 `unsafe_dynamic_formulas=1`，`apply` 拒绝原样回填并引导改用 `export-bilingual-xlsx`。
+   - **同词多义隔离**：按 `Sheet + 表头 + 列角色` 隔离 `cache_key`（如「套」在零件名列为 `Sleeve`、计量单位列为 `Set`；「黑」在表面处理列为 `Black Oxide`、颜色列为 `Black`）。
+   - **无共享串表兼容**：同时覆盖 `t="s"` 与 `t="inlineStr"`。
+2. **现代单元格嵌图真实核验**：
+   - 模式 A 严禁 `openpyxl` load→save 覆盖回存；`apply` 走 `zipfile + lxml` 手术级直改并解耦追加 `sharedStrings`。
+   - 写后逐张核验 WPS `DISPIMG` 与 Excel 365 `richData` 最终目标媒体文件（`xl/media/*`）真实存在于 ZIP 包且 SHA-256 一致；损坏/缺失/越界引用单列 `broken_image_refs`，绝不计入已验证数量。
+   - 默认不改公共 `styles.xml`、列宽与行高，通过 `overflow_warnings` 报告译文视觉宽度超原文 `1.6×` 的单元格坐标。
+
+## 二、Word（`.docx`，`adapter_docx.py`）
+
+- **强制 `lxml` 写回**：标准库 `ElementTree` 会丢失仅在 `mc:Ignorable` 中引用的命名空间声明；`extract` 保持 100% 标准库，`apply` 缺失 `lxml` 直接拒写。
+- **结构与安全分段**：正文、任意深度嵌套表、`w:sdt` 内容控件（分配独立路径与分组边界，抽取完毕断言所有 `locator` 100% 唯一防串段）、`word/header*.xml`、`word/footer*.xml` 与可选文本框（`--include-textbox`，仅抽 `<mc:Choice>` 防双写）全覆盖；同一 XML 部件内跨段持续追踪复杂域嵌套深度（`fldChar begin/separate/end`），含 `w:br`/`w:tab` 的混合 Run 按子节点切分保留格式并提取可见文字。
+- **安全回填与 Fallback 保护**：`<r id>` 或 `<x id>` 校验失败原段保留不强塞；Choice→Fallback 严格按原始分段序号 1-to-1 同步，无法匹配时保留原 Fallback 不动并记录告警（绝不合并清空受保护件号）。可选 `--verify-libreoffice` 用隔离 Profile 转 PDF 验真。
+- **已知 P2 边界**：含 `<r id>` 的多样式段落若译文含未转义裸 `&` 或 `<`（如 `Q&T`），会被 XML 校验拦截并安全跳过保留原文，需写作 `&amp;` / `&lt;`。
+
+## 三、PDF（`adapter_pdf.py`）
+
+- **只切任务、不物理拆页**：`--pages preview-risk` 自动跳过封面目录抽选正文/密表/图文各 1 页，在完整原件副本按页回填并执行 `subset_fonts()` 压缩体积。
+- **副本试排与邻行保护闸门**：`apply` 保护与链接 `rect`、插图 `bbox` 或**任何其他未选中文字块/字符 bbox** 相交的区域（杜绝密表误擦邻行锁定数字）；先在临时空白页试排 `insert_htmlbox` 校验 `spare_height >= 0`、`scale >= 0.55`、`>= 5.0pt`，通过才采样底色回填，否则保留原文并写入 `--overflow-html`；写后重新抽字复核所有 `translatable=0` 锁定数字/件号 100% 存活。
+- **本机满血扩展**：支持 `export-babeldoc-glossary`、`run-babeldoc`（`pdf2zh_next`）与 `parse-docling`（`docling`）；扫描页标 `needs_ocr`。
+
+## 四、图片翻译（`adapter_image.py`，4 档优先级）
+
+1. **第一优先：原图 + 外置双语对照表**（零毁图风险，本机与云电脑立即可用）。
+2. **第二优先：工程图三件套（`render-three-piece`）**：输出 ① `01_original_untouched`（强验 SHA-256 一致）+ ② `02_annotated_numbered.png`（高对比编号气泡，自动避让锁定尺寸区，`badge_overlaps_locked == 0`）+ ③ `03_bilingual_legend.html/png`；本机默认 `RapidOCR`（`∅/Φ/φ` 归一 `Ø`），云电脑支持 `--ocr json --ocr-json`。
+3. **第二优先：宣传图美化重排（`render-poster`）**：原图 base64 原样嵌入，经 Chrome 模板出 2× 高清 PNG，不篡改主体。
+4. **第三优先：白底纯色区无损原位替字（`render-inplace`）**：
+   - 仅限输出无损 `.png`（拒绝 `.jpg`/`.jpeg` 防止有损重编码污染锁定区），完整保留输入 `RGBA` 透明通道；
+   - 仅对低方差白底、无斜线/轮廓压字（OpenCV 边界环方差 + 穿透率 + `HoughLinesP` 拦截）且不碰锁定区的框替字；
+   - **落盘后重新打开磁盘 PNG** 逐通道断言 `outside_mask_max_diff == 0` 与 `locked_max_diff == 0`；拒擦区与 `failed` 项保留原像素并转外置图例。
+5. **已知 P2 边界**：
+   - 铭牌紧凑原框为守住 `outside_mask_max_diff == 0` 会自动缩字，较长德/英/西/俄译文在窄框内字号偏小但完整无截断；
+   - 部分中文字体下 RapidOCR 可能将全角中点 `N·m` 识别为 `N. m`，关键工程图纸建议默认走三件套或人工复核 OCR 文本。
+
+## 五、美化排版与双语对照（`render_beautify.py`）
+
+- **Chrome / Typst 双引擎**：`--engine chrome` 用 `templates/industrial.html` 出精排 PDF/2× PNG；`--engine typst` 用 `templates/industrial.typ` 秒级编译多页手册（含 TOC 书签与跨页重复表头），无 `typst` 自动回退 `chrome`。模板针对 5 官方 LTR 语种（`zh`/`en`/`de`/`es`/`ru`）优化了比例西里尔/拉丁字体栈、西语重音（`áéíóúñ¿¡`）与德语长复合词折行（`äöüß`、`overflow-wrap: anywhere; hyphens: auto`）。
+- **状态白名单与原文覆盖清单**：严格只放行 `status IN ('done', 'needs_review')`；`failed` 项显示原文并标红 `[QA FAILED]`，绝不输出错误译文，在 `coverage_report.json` 单独记为 `failed_count`（不计入 `translated_rendered`），并强断言 `missing_count == 0`。
