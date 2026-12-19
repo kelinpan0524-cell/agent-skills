@@ -19,7 +19,7 @@ import zipfile
 from pathlib import Path
 
 VERSIONS = {
-    "build_version": "1.1.0",
+    "build_version": "1.1.1",
     "glossary_version": "1.0.0",
     "template_version": "1.0.0",
     "manifest_schema_version": 1,
@@ -205,7 +205,7 @@ def inspect_pdf(path: Path, env: dict) -> dict:
             doc.close()
             info.update({"pages": pages, "sampled_text_pages": f"{text_pages}/{sample_n}", "has_links": has_links})
             if text_pages == 0:
-                info["recommended"] = "疑似扫描件或轮廓图纸 PDF：建议走 OCR/美化重排或双页对照（不强行原位盖白框）"
+                info["recommended"] = "疑似扫描件或轮廓图纸 PDF：默认优先逐批转图交豆包/宿主多模态视觉模型（每批 3-6 页，结合 5 套工业词库）直接识图翻译并美化/双语排版（不强行原位盖白框，无需本地 OCR/Docling）"
             elif pages > 30:
                 info["recommended"] = "大页数数字 PDF：建议风险抽样试翻 3 页（正文/密表/图文各 1 页）再整本翻，只切任务不拆原件"
             else:
@@ -226,10 +226,9 @@ def inspect_image(path: Path, env: dict) -> dict:
                 info["size_px"] = list(im.size)
         except Exception:
             pass
+    info["recommended"] = "默认优先直接交豆包/宿主多模态视觉模型结合 5 套工业词库识图翻译（大量图片按每批 3-6 张分批处理、汇总双语/精排报告）；仅纯离线或确需像素级坐标气泡/无损 PNG 原位替字时再调用本机 RapidOCR 三件套"
     if env["unlocked"]["L2_ocr_rapidocr"]:
-        info["recommended"] = "本机 RapidOCR 就绪：工程/尺寸图推荐三件套（零改动原图+独立编号图+双语图例）；宣传图可 HTML+Chrome 美化重排"
-    else:
-        info["recommended"] = "云端/无 OCR 环境：优先交付「零改动原图 + 外置双语对照表」，坐标精度验证后再启用气泡标注"
+        info["offline_ocr_fallback"] = "本机 RapidOCR 已就绪（仅作纯离线或像素级气泡/无损 PNG 原位替字可选兜底）"
     return info
 
 

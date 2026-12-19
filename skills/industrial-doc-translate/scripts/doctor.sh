@@ -169,25 +169,16 @@ is_first_run = (profile_data is None) and (not venv_ready)
 if env_kind == "cloud_desktop":
     rec_preset = "minimal"
     rec_comps = []
-elif ram_gb is not None and ram_gb < 12:
+else:
     rec_preset = "core-lite"
     rec_comps = ["core-lite"]
-else:
-    rec_preset = "core"
-    rec_comps = ["core-lite", "ocr"]
 
 components = {
     "core-lite": {
         "installed": core_lite_ok,
         "recommended": env_kind == "local_desktop",
-        "size_hint": "~90 MB",
-        "label": "高保真原位翻译核心（Word/Excel/PDF/图片基础，独立 .venv 不污染系统）",
-    },
-    "ocr": {
-        "installed": ocr_ok,
-        "recommended": env_kind == "local_desktop" and (ram_gb is None or ram_gb >= 12),
-        "size_hint": "~150 MB",
-        "label": "本机离线图片/扫描件 OCR（RapidOCR；豆包云电脑/已接豆包视觉时可不装）",
+        "size_hint": "~90 MB（推荐，零 PyTorch）",
+        "label": "高保真原位翻译核心（Word/Excel/PDF 手术级回填，独立 .venv 不污染系统；图纸/扫描件默认走豆包/宿主多模态视觉模型）",
     },
     "chrome": {
         "installed": chrome_ok,
@@ -201,23 +192,23 @@ components = {
         "size_hint": "~600 MB（可选）",
         "label": "老格式 .doc/.xls 转换与 Word/Excel 转 PDF 验真",
     },
-    "babeldoc": {
-        "installed": babeldoc_ok,
-        "recommended": False,
-        "size_hint": "~200 MB（可选）",
-        "label": "复杂多栏数字 PDF 原样直翻（pdf2zh-next）",
-    },
     "typst": {
         "installed": typst_ok,
         "recommended": False,
         "size_hint": "~40 MB（可选）",
         "label": "百页多语种手册秒级双语排版引擎",
     },
-    "docling": {
-        "installed": docling_ok,
+    "babeldoc": {
+        "installed": babeldoc_ok,
         "recommended": False,
-        "size_hint": "~1.5 GB（大件可选，仅 16G+ 本机建议）",
-        "label": "复杂扫描 PDF 合并表深度结构解析",
+        "size_hint": "~200 MB（可选）",
+        "label": "复杂多栏数字 PDF 原样直翻（pdf2zh-next）",
+    },
+    "ocr": {
+        "installed": ocr_ok,
+        "recommended": False,
+        "size_hint": "~150 MB（仅纯离线兜底可选）",
+        "label": "本机离线 RapidOCR（默认优先走豆包/宿主多模态视觉模型识图，通常无需安装）",
     },
 }
 
@@ -233,6 +224,7 @@ out = {
     "venv_ready": venv_ready,
     "recommended_preset": rec_preset,
     "recommended_components": rec_comps,
+    "vision_first_policy": "图片、工程图纸与扫描 PDF 默认优先走豆包或宿主多模态视觉模型结合 5 套工业词库直接识图翻译，不再推荐安装依赖 PyTorch 的 Docling。",
     "components": components,
     "unlocked": env_report.get("unlocked") or {},
 }
@@ -353,6 +345,7 @@ setup_babeldoc() {
 }
 
 setup_docling() {
+  echo "⚠ 提示：docling 依赖 PyTorch（约 1.5GB），在老 Intel Mac、非 3.12 Python 或部分 Windows/云电脑上易出现兼容问题；日常扫描件与复杂表格建议直接用豆包/宿主多模态视觉模型翻译。"
   if command -v docling >/dev/null 2>&1; then
     echo "✓ docling 已安装，跳过"
     return 0
@@ -390,12 +383,11 @@ setup_libreoffice() {
 }
 
 setup_pro() {
-  echo "== 按需安装高阶可选工具（跳过已安装项）"
+  echo "== 按需安装高阶可选工具（已默认跳过含 PyTorch 兼容风险的 docling；如需离线 docling 请单独执行 --setup docling）"
   setup_babeldoc || return $?
-  setup_docling || return $?
   setup_typst || return $?
   setup_libreoffice || return $?
-  write_setup_profile "pro" "babeldoc,docling,typst,libreoffice" || return $?
+  write_setup_profile "pro" "babeldoc,typst,libreoffice" || return $?
   echo "✓ 高阶可选工具检查与安装完成"
 }
 
@@ -482,9 +474,9 @@ case "${1:-}" in
         ;;
       pro) setup_pro || exit $? ;;
       all)
-        setup_core || exit $?
+        setup_core_lite || exit $?
         setup_pro || exit $?
-        write_setup_profile "all" "core-lite,ocr,babeldoc,docling,typst,libreoffice" || exit $?
+        write_setup_profile "all" "core-lite,babeldoc,typst,libreoffice" || exit $?
         ;;
       custom)
         if [ "${3:-}" = "--components" ]; then
@@ -506,8 +498,8 @@ case "${1:-}" in
   bash "$SKILL_DIR/scripts/doctor.sh" --first-run-check                首次运行环境识别与可选组件推荐（只读 JSON）
   bash "$SKILL_DIR/scripts/doctor.sh" run <script.py> [args...]        用独立 .venv（无则回退系统 Python）运行脚本
   bash "$SKILL_DIR/scripts/doctor.sh" --self-test                      离线自检（不联网、不改本机）
-  bash "$SKILL_DIR/scripts/doctor.sh" --setup minimal|core-lite|core   按需配置（零安装 / 轻量核心 / 核心+离线OCR）
-  bash "$SKILL_DIR/scripts/doctor.sh" --setup custom --components ...  自选安装任意可选组件组合（ocr,typst,babeldoc,libreoffice,docling）
+  bash "$SKILL_DIR/scripts/doctor.sh" --setup minimal|core-lite|core   按需配置（零安装 / 推荐本机轻量核心 / 含纯离线OCR）
+  bash "$SKILL_DIR/scripts/doctor.sh" --setup custom --components ...  自选安装任意可选组件组合（core-lite,typst,babeldoc,libreoffice,ocr）
 HELP
     ;;
   "")

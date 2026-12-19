@@ -1,7 +1,7 @@
 ---
 name: industrial-doc-translate
 description: 细分行业通用多格式翻译：面向汽配与制造业术语，支持表格、文档、PDF 与图片原样直翻、美化重排及双语对照，默认本机满血、支持云电脑轻量兜底，含自动询问、断点续传与语义质检。
-version: 1.1.0
+version: 1.1.1
 author: Kelin Pan (kelinpan0524-cell), Antigravity
 license: MIT
 platforms: [macos, linux, windows]
@@ -33,22 +33,24 @@ bash "$SKILL_DIR/scripts/doctor.sh" --first-run-check
 ```
 
 2. **首次使用按环境弹出“可选组件菜单”让用户勾选**（当 `is_first_run: true` 时，**先问用户再装，绝不静默下载大包**；选完写入 `.setup_profile.json`，后续不再打扰）：
-   - **豆包云电脑 / 受限容器（默认推荐 `minimal`）**：零安装秒用（纯 Python 标准库 + 豆包原生识图 + HTML/Chrome 排版）；仅当要高保真原位写回 `.docx/.xlsx` 时才按需选 `core-lite`（~90MB），**默认不装** RapidOCR / LibreOffice / Docling。
-   - **本机电脑 macOS / Windows / Linux（默认推荐 `core-lite` 或 `core`）**：
-     - `core-lite`（~90MB，推荐）：独立 `.venv` + Word/Excel/PDF 高保真原位回填（不污染系统 Python，无 `uv` 自动回退 `python3 -m venv`）
-     - `ocr`（~150MB，可选）：本机离线 RapidOCR（若已用豆包视觉识图可不装）
+   - **视觉识别默认优先走豆包/宿主多模态模型**：工程图纸、外文图片、扫描版 PDF 及复杂扫描合并表，**默认直接交给豆包多模态或当前宿主视觉模型识别并结合 5 套工业词库翻译**，无需在本地安装 PyTorch、Docling 或重型本地 OCR，免去跨平台兼容坑且识别更准。
+   - **豆包云电脑 / 受限容器（默认推荐 `minimal`）**：零安装秒用（纯 Python 标准库 + 豆包原生多模态识图 + HTML/Chrome 排版）；仅当要高保真原位写回 `.docx/.xlsx` 时才按需选 `core-lite`（~90MB），**默认不装** RapidOCR / LibreOffice / Docling。
+   - **本机电脑 macOS / Windows / Linux（默认推荐 `core-lite`，零 PyTorch 依赖）**：
+     - `core-lite`（~90MB，推荐）：独立 `.venv` + Word/Excel/PDF 高保真原位回填（不污染系统 Python，无 `uv` 自动回退 `python3 -m venv`；图片/扫描件默认走豆包/宿主多模态视觉模型）
      - `libreoffice`（~600MB，可选）：老版 `.doc/.xls` 升格与转 PDF 验真
-     - `babeldoc` / `typst`（可选）：复杂多栏 PDF 直翻 / 百页双语手册秒级编译
-     - `docling`（~1.5GB，大件可选，仅 16G+ 本机建议）：超复杂扫描合并表解析
+     - `typst`（~40MB，可选）/ `babeldoc`（~200MB，可选）：百页双语手册秒级编译 / 复杂多栏数字 PDF 直翻
+     - `ocr`（~150MB，纯离线兜底可选）：仅当宿主无视觉识图能力或需 100% 离线跑图时才装 RapidOCR；`docling`（依赖 PyTorch 约 1.5GB，易出兼容问题）已移出推荐与 `--setup pro` 套餐，默认不再推荐安装。
 
 ```bash
-bash "$SKILL_DIR/scripts/doctor.sh" --setup minimal                                # 云电脑/零安装模式
-bash "$SKILL_DIR/scripts/doctor.sh" --setup core-lite                              # 轻量高保真核心（不含离线OCR）
-bash "$SKILL_DIR/scripts/doctor.sh" --setup core                                   # 推荐本机全能（core-lite + 离线OCR）
+bash "$SKILL_DIR/scripts/doctor.sh" --setup minimal                                # 云电脑/零安装模式（默认走豆包多模态）
+bash "$SKILL_DIR/scripts/doctor.sh" --setup core-lite                              # 本机推荐轻量核心（~90MB，零 PyTorch）
 bash "$SKILL_DIR/scripts/doctor.sh" --setup custom --components core-lite,typst    # 按用户勾选自由组合
+bash "$SKILL_DIR/scripts/doctor.sh" --setup core                                   # 仅纯离线场景（core-lite + 本地 RapidOCR）
 ```
 
-> **大文件多页 PDF 与多图批量处理须知**：多页大 PDF 一律先走 `probe.py` 评估页数与扫描页占比，再按 `--pages preview-risk` 或分段页码（每批 5–8 页）配合 SQLite 清单断点续跑；多张图片一起发时按 **2–3 张并发分批识图**，逐页清理中间大图避免爆内存或单轮超时。详见 [按需环境配置](references/env-setup.md)。
+> **大文件多页 PDF 与大量图片批量处理须知（坚持视觉模型优先，不退回本地 OCR）**：
+> - 多页文字 PDF：先走 `probe.py` 评估页数与扫描页占比，按 `--pages preview-risk` 或分段页码配合 SQLite 清单断点续跑；
+> - **多页扫描 PDF 与大量图片（如 10–50 张图）**：**依然优先走豆包/宿主多模态视觉模型**（而非退回本地 RapidOCR/Docling），通过**每批 3–6 张/页并发分批识图 + 逐批写入任务清单/汇总双语报告 + 及时释放中间大图内存**解决上下文与内存上限问题。详见 [按需环境配置](references/env-setup.md)。
 
 ## Procedure（5 步闭环）
 
@@ -79,7 +81,8 @@ bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_docx.py" ext
 # 3) PDF（--pages preview-risk 自动跳过封面目录抽正文/密表/图文各 1 页，或 all / 1-5）
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_pdf.py" extract <输入.pdf> --db work/pdf.sqlite --packs "$PACKS" --target-lang es --pages preview-risk
 
-# 4) 图片（本机 RapidOCR 或云端 --ocr json --ocr-json boxes.json；自动锁定尺寸线与件号）
+# 4) 图片与扫描 PDF（单图与大量多图均优先走豆包/宿主多模态视觉模型，每批 3–6 张结合 5 套词库直接翻译汇总）；
+#    仅当宿主无视觉能力、100% 离线或用户明确要像素级气泡编号/无损 PNG 原位替字时，才运行下方 adapter_image.py：
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_image.py" extract <输入.png> --db work/img.sqlite --packs "$PACKS" --target-lang ru
 
 # 5) 取批翻译：Agent 原生分批（中断可先 recover-running），或配 OPENAI_API_KEY 走并发 API
@@ -99,10 +102,9 @@ bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_xlsx.py" exp
 # Word：lxml 手术回填（保 mc:Ignorable/媒体/域/超链接/书签 + 1-to-1 同步 Fallback + 可选 LibreOffice 验真）
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_docx.py" apply <输入.docx> --db work/docx.sqlite --out work/out.docx --verify-libreoffice
 
-# PDF：原件副本试排回填（防误擦邻行锁定数字，溢出进 overflow.html，保链接/TOC 并子集化字体）
+# PDF：原件副本试排回填（防误擦邻行锁定数字，溢出进 overflow.html，保链接/TOC 并子集化字体）；扫描页优先用豆包/多模态视觉模型直接读图翻译
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_pdf.py" apply <输入.pdf> --db work/pdf.sqlite --out work/out.pdf --overflow-html work/overflow.html
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_pdf.py" run-babeldoc <输入.pdf> --out-dir work/babeldoc --packs "$PACKS"
-bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_pdf.py" parse-docling <输入.pdf> --out-dir work/docling
 
 # 图片：工程图默认三件套；白底铭牌仅限无损 .png 原位替字（保 RGBA + 落盘重读像素 Diff=0）；宣传图 2× 重排
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_image.py" render-three-piece <输入.png> --db work/img.sqlite --out-dir work/three_piece
