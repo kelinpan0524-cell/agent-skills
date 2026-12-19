@@ -139,6 +139,7 @@ except Exception:
 in_container = (
     pathlib.Path("/.dockerenv").exists()
     or pathlib.Path("/run/.containerenv").exists()
+    or ".doubao/agent_mode" in str(script_dir)
     or any(os.environ.get(k) for k in ("DOUBAO_WORK", "DOUBAO_SANDBOX", "COZE_SANDBOX", "CODESPACES", "CLOUD_DESKTOP"))
 )
 if not in_container and sys_os == "linux" and pathlib.Path("/proc/1/cgroup").is_file():
