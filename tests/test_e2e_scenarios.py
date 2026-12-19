@@ -914,10 +914,11 @@ def run_scenario_1_excel(work_dir: Path, visual_dir: Path | None, env: dict) -> 
         assert c2_row[4] and c2_row[4] != c2_row[3] and "Control Arm" in str(c2_row[4]), f"P1-R01 bilingual export missing real translation: {c2_row}"
         report["checks"].append("1b_p1_r01_dynamic_bilingual_has_real_translations_ok")
 
-    # 1b-3 (P1-02): 跨表局部 definedName (Data!Status) 保护 + LibreOffice 重算结果保持 1
-    f_xlocal = sdir / "cross_local_status.xlsx"
-    with zipfile.ZipFile(f_xlocal, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("[Content_Types].xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    # 1b-3 (P1-02): 跨表局部 definedName (Data!Status 与俄语 Data!Статус) 保护 + LibreOffice 重算结果保持 1
+    for tag, dn_name in (("en", "Status"), ("ru", "Статус")):
+        f_xlocal = sdir / f"cross_local_{tag}.xlsx"
+        with zipfile.ZipFile(f_xlocal, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("[Content_Types].xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
   <Default Extension="xml" ContentType="application/xml"/>
@@ -926,29 +927,29 @@ def run_scenario_1_excel(work_dir: Path, visual_dir: Path | None, env: dict) -> 
   <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
   <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
 </Types>""")
-        zf.writestr("_rels/.rels", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>')
-        zf.writestr("xl/workbook.xml", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Calc" sheetId="1" r:id="rId1"/><sheet name="Data" sheetId="2" r:id="rId2"/></sheets><definedNames><definedName name="Status" localSheetId="1">Data!$A$1</definedName></definedNames></workbook>')
-        zf.writestr("xl/_rels/workbook.xml.rels", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>')
-        zf.writestr("xl/styles.xml", XLSX_STYLES_XML)
-        zf.writestr("xl/worksheets/sheet1.xml", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f>IF(Data!Status="合格",1,0)</f><v>1</v></c></row></sheetData></worksheet>')
-        zf.writestr("xl/worksheets/sheet2.xml", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>合格</t></is></c><c r="B1" t="inlineStr"><is><t>锁紧螺母</t></is></c></row></sheetData></worksheet>')
-    db_xl = sdir / "cross_local.sqlite"
-    st_xl = ax.extract_xlsx(f_xlocal, db_xl, packs, "en", {})
-    assert st_xl["unsafe_dynamic_formulas"] is False and st_xl["preserved_formula_dep"] == 1
-    b_xl = mf.next_batch(db_xl, 10, None)
-    assert [u["locator"] for u in b_xl["units"]] == ["Data!B1"]
-    xl_j = sdir / "xl_out.json"
-    xl_j.write_text(json.dumps(_batch_payload(b_xl, [{"item_id": b_xl["units"][0]["item_id"], "attempt_no": 1, "tgt_masked": "Lock Nut"}])), encoding="utf-8")
-    assert mf.commit_batch(db_xl, xl_j)["committed"] == 1
-    if env["unlocked"]["L2_ooxml_lxml_inplace"]:
-        out_xl = sdir / "cross_local_out.xlsx"
-        ax.apply_xlsx(f_xlocal, db_xl, out_xl)
-        if env["python_libs"].get("openpyxl") and find_soffice():
-            import openpyxl  # type: ignore
-            rx_xl = libreoffice_convert(out_xl, sdir / "lo_xl", "xlsx")
-            wb_xl = openpyxl.load_workbook(rx_xl, data_only=True)
-            assert wb_xl["Calc"]["A1"].value == 1 and wb_xl["Data"]["A1"].value == "合格" and wb_xl["Data"]["B1"].value == "Lock Nut"
-    report["checks"].append("1b_p1_02_cross_sheet_local_defined_name_ok")
+            zf.writestr("_rels/.rels", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>')
+            zf.writestr("xl/workbook.xml", f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Calc" sheetId="1" r:id="rId1"/><sheet name="Data" sheetId="2" r:id="rId2"/></sheets><definedNames><definedName name="{dn_name}" localSheetId="1">Data!$A$1</definedName></definedNames></workbook>')
+            zf.writestr("xl/_rels/workbook.xml.rels", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>')
+            zf.writestr("xl/styles.xml", XLSX_STYLES_XML)
+            zf.writestr("xl/worksheets/sheet1.xml", f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f>IF(Data!{dn_name}="合格",1,0)</f><v>1</v></c></row></sheetData></worksheet>')
+            zf.writestr("xl/worksheets/sheet2.xml", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>合格</t></is></c><c r="B1" t="inlineStr"><is><t>锁紧螺母</t></is></c></row></sheetData></worksheet>')
+        db_xl = sdir / f"cross_local_{tag}.sqlite"
+        st_xl = ax.extract_xlsx(f_xlocal, db_xl, packs, "en", {})
+        assert st_xl["unsafe_dynamic_formulas"] is False and st_xl["preserved_formula_dep"] == 1
+        b_xl = mf.next_batch(db_xl, 10, None)
+        assert [u["locator"] for u in b_xl["units"]] == ["Data!B1"]
+        xl_j = sdir / f"xl_out_{tag}.json"
+        xl_j.write_text(json.dumps(_batch_payload(b_xl, [{"item_id": b_xl["units"][0]["item_id"], "attempt_no": 1, "tgt_masked": "Lock Nut"}])), encoding="utf-8")
+        assert mf.commit_batch(db_xl, xl_j)["committed"] == 1
+        if env["unlocked"]["L2_ooxml_lxml_inplace"]:
+            out_xl = sdir / f"cross_local_{tag}_out.xlsx"
+            ax.apply_xlsx(f_xlocal, db_xl, out_xl)
+            if env["python_libs"].get("openpyxl") and find_soffice():
+                import openpyxl  # type: ignore
+                rx_xl = libreoffice_convert(out_xl, sdir / f"lo_xl_{tag}", "xlsx")
+                wb_xl = openpyxl.load_workbook(rx_xl, data_only=True)
+                assert wb_xl["Calc"]["A1"].value == 1 and wb_xl["Data"]["A1"].value == "合格" and wb_xl["Data"]["B1"].value == "Lock Nut"
+    report["checks"].append("1b_p1_02_cross_sheet_local_defined_name_en_and_ru_ok")
 
     # 1c (P1-03): 移除 1 张 WPS 媒体 + 1 张 Excel 365 媒体 + 损坏 rvb i="bad"/缺失 rvb -> 严禁虚报 verified，必须输出 broken_image_refs
     f_brk = sdir / "formula_broken_media.xlsx"
@@ -1098,7 +1099,7 @@ def run_scenario_2_docx(work_dir: Path, visual_dir: Path | None, env: dict) -> d
     assert mf.commit_batch(db_doc, oj)["failed"] == 0
     report["checks"].append("2b_commit_and_qa_ok")
 
-    # 2d (P1-05 + P1-09 + P1-12): 同段数子段错位文本框保原 Fallback + 加粗 <5 mm / 空样式壳 <r id="1"></r> 拦截
+    # 2d (P1-05 + P1-09 + P1-12): 同段数子段错位文本框保原 Fallback + 加粗 <5 mm / NBSP·NNBSP 负号 / U+200B 零宽壳 / 仅剩编码拦截与纵深防御
     f_r2w = sdir / "word_r2_adv.docx"
     with zipfile.ZipFile(f_r2w, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("[Content_Types].xml", '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>')
@@ -1107,6 +1108,9 @@ def run_scenario_2_docx(work_dir: Path, visual_dir: Path | None, env: dict) -> d
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:v="urn:schemas-microsoft-com:vml"><w:body>
   <w:p><w:r><w:t>厚度 </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>&lt;5 mm</w:t></w:r></w:p>
   <w:p><w:r><w:t>注意事项 </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>危险</w:t></w:r></w:p>
+  <w:p><w:r><w:t>温度 &#x2212;&#x00a0;40 °C</w:t></w:r></w:p>
+  <w:p><w:r><w:t>温度 &#x2212;&#x202f;40 °C</w:t></w:r></w:p>
+  <w:p><w:r><w:t>禁止使用 EPDM</w:t></w:r></w:p>
   <w:p><w:r><mc:AlternateContent>
     <mc:Choice Requires="wps"><w:drawing><wp:inline><a:graphic><a:graphicData><wps:wsp><wps:txbx><w:txbxContent><w:p><w:r><w:t>件号</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>ABC-123</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>名称 主轴</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></mc:Choice>
     <mc:Fallback><w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:r><w:t>件号 ABC-123</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>名称</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>主轴</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback>
@@ -1119,20 +1123,30 @@ def run_scenario_2_docx(work_dir: Path, visual_dir: Path | None, env: dict) -> d
     r2w_bad.write_text(json.dumps(_batch_payload(b_r2w, [
         {"item_id": u["item_id"], "attempt_no": u["attempt_no"],
          "tgt_masked": ('Thickness <r id="1">&gt;5 mm</r>' if "5 mm" in u["src_masked"] else
-                        '<r id="1"></r>' if "危险" in u["src_masked"] else
+                        '<r id="1">\u200b</r>' if "危险" in u["src_masked"] else
+                        "Temperature 40 °C" if "40 °C" in u["src_masked"] else
+                        '<x id="P1"/>' if "禁止使用" in u["src_masked"] else
                         "Part No." if u["src_masked"].strip() == "件号" else "Name Spindle")}
         for u in b_r2w["units"]
     ]), ensure_ascii=False), encoding="utf-8")
     r2w_res = mf.commit_batch(db_r2w, r2w_bad)
-    assert r2w_res["failed"] == 2 and r2w_res["committed"] == 4
+    assert r2w_res["failed"] == 5 and r2w_res["committed"] == 7, f"Expected 5 QA blockers + 2 ok: {r2w_res}"
     if env["unlocked"]["L2_ooxml_lxml_inplace"]:
+        # 纵深防御：即使强行将零宽空壳和仅剩 EPDM 写为 done，apply_docx 仍拒写并保原文
+        c_def = mf.open_db(db_r2w)
+        c_def.execute("UPDATE items SET status='done', tgt_masked='<r id=\"1\">\u200b</r>', tgt_text='<r id=\"1\">\u200b</r>' WHERE src_text LIKE '%危险%'")
+        c_def.execute("UPDATE items SET status='done', tgt_masked='<x id=\"P1\"/>', tgt_text='EPDM' WHERE src_text LIKE '%禁止使用%'")
+        c_def.commit(); c_def.close()
         out_r2w = sdir / "docx_r2_out.docx"
         ap_r2w = ad.apply_docx(f_r2w, db_r2w, out_r2w)
         assert ap_r2w["textbox_fallbacks_synced"] == 0 and any(w["reason"] == "fallback_content_mismatch" for w in ap_r2w["textbox_fallback_warnings"])
+        sk_rsns = {s["reason"] for s in ap_r2w["skipped"]}
+        assert "empty_visible_translation" in sk_rsns and "missing_translatable_body" in sk_rsns
         with zipfile.ZipFile(out_r2w, "r") as zf:
-            fb_el = next(el for el in ET.fromstring(zf.read("word/document.xml")).iter() if el.tag.endswith("}Fallback"))
-            assert "件号 ABC-123" in "".join(fb_el.itertext())
-    report["checks"].append("2d_p1_05_mismatch_p1_09_bold_lt_p1_12_empty_shell_ok")
+            dxml_r2 = zf.read("word/document.xml").decode("utf-8")
+            fb_el = next(el for el in ET.fromstring(dxml_r2).iter() if el.tag.endswith("}Fallback"))
+            assert "件号 ABC-123" in "".join(fb_el.itertext()) and "注意事项" in dxml_r2 and "禁止使用 EPDM" in dxml_r2
+    report["checks"].append("2d_p1_05_mismatch_p1_09_nbsp_nnbsp_p1_12_zwsp_dnt_only_ok")
 
     if env["unlocked"]["L2_ooxml_lxml_inplace"]:
         # P0-01: 同路径与软链拒写且原件字节无损
@@ -1254,7 +1268,7 @@ def run_scenario_3_pdf_and_beautify(work_dir: Path, visual_dir: Path | None, env
         report["p1_07_adjacent_locked"] = {"locked_verified": ap_adj["locked_verified"], "protected": ap_adj["blocks_preserved_protected"], "applied": ap_adj["blocks_applied"]}
         report["checks"].append("3c_p1_07_pdf_adjacent_locked_numbers_100pct_preserved_ok")
 
-        # 3c-2 (P1-11): 2 页 PDF 改词库仅重抽第 1 页 -> 第 2 页旧译文绝不混入输出 PDF
+        # 3c-2 (P1-11 R3): 2 页 PDF 改词库仅重抽第 1 页 -> next_batch 绝不派发第 2 页且 apply_pdf / render_beautify 零混入旧译名 Black
         f_part = sdir / "pdf_p1_11_partial.pdf"
         pdoc = pymupdf.open()
         pdoc.new_page(width=595, height=400).insert_textbox(pymupdf.Rect(50, 50, 500, 120), "Page one Blackening spec", fontsize=12)
@@ -1265,14 +1279,14 @@ def run_scenario_3_pdf_and_beautify(work_dir: Path, visual_dir: Path | None, env
         bp_all = mf.next_batch(db_part, 20, None)
         pj1 = sdir / "part_c1.json"
         pj1.write_text(json.dumps(_batch_payload(bp_all, [
-            {"item_id": u["item_id"], "attempt_no": u["attempt_no"], "tgt_masked": u["src_masked"].replace("Blackening", "STALE_V1_BLACK")}
+            {"item_id": u["item_id"], "attempt_no": u["attempt_no"], "tgt_masked": u["src_masked"].replace("Blackening", "Black")}
             for u in bp_all["units"]
         ])), encoding="utf-8")
         assert mf.commit_batch(db_part, pj1)["committed"] == 2
         apdf.extract_pdf(f_part, db_part, packs, pages_spec="1", target_lang="en", extra_terms={"Blackening": "Black Oxide"})
         bp_p1 = mf.next_batch(db_part, 20, None)
-        p1_u = next(u for u in bp_p1["units"] if u["locator"].startswith("p001#"))
-        assert p1_u["attempt_no"] == 2
+        assert len(bp_p1["units"]) == 1 and bp_p1["units"][0]["locator"].startswith("p001#") and bp_p1["units"][0]["attempt_no"] == 2
+        p1_u = bp_p1["units"][0]
         pj2 = sdir / "part_c2.json"
         pj2.write_text(json.dumps(_batch_payload(bp_p1, [
             {"item_id": p1_u["item_id"], "attempt_no": p1_u["attempt_no"], "tgt_masked": "Page one Black Oxide spec"}
@@ -1281,9 +1295,12 @@ def run_scenario_3_pdf_and_beautify(work_dir: Path, visual_dir: Path | None, env
         out_part = sdir / "pdf_p1_11_out.pdf"
         apdf.apply_pdf(f_part, db_part, out_part)
         chk_pt = pymupdf.open(str(out_part))
-        assert "Black Oxide" in chk_pt[0].get_text("text") and "STALE_V1_BLACK" not in chk_pt[1].get_text("text")
+        assert "Black Oxide" in chk_pt[0].get_text("text") and "Page two Black " not in chk_pt[1].get_text("text")
         chk_pt.close()
-        report["checks"].append("3c_p1_11_pdf_partial_reextract_no_stale_mix_ok")
+        rb_part = rb.render_beautify(sdir / "pdf_p1_11_beautify.pdf", db_path=db_part, engine="chrome", layout="side-by-side", title="P1-11 Partial")
+        rb_part_html = Path(rb_part["html"]).read_text(encoding="utf-8")
+        assert rb_part["coverage"]["rendered_items"] == 1 and "Black Oxide" in rb_part_html and "Page two Black" not in rb_part_html and "p002#" not in rb_part_html
+        report["checks"].append("3c_p1_11_pdf_partial_reextract_no_dispatch_and_beautify_clean_ok")
 
         if visual_dir:
             o_pngs, t_pngs = pdf_to_pngs(f_pdf, sdir / "po", 135, 4), pdf_to_pngs(out_pdf, sdir / "pt", 135, 4)
@@ -1367,32 +1384,36 @@ def run_scenario_3_pdf_and_beautify(work_dir: Path, visual_dir: Path | None, env
             else: os.environ["IDT_DISABLE_TYPST"] = old_e
         report["checks"].append("3d_5lang_typst_p1_14_and_fallback_ok")
 
-    # 3d-2 (P1-14 Docling JSON texts + table_cells failed 阻断) & 3d-3 (P1-R03 退出码=1 不误报旧文件成功)
-    dl_json = sdir / "docling_r2_p14.json"
+    # 3d-2 (P1-14 R3: Docling JSON texts + table_cells 省略顶层 status 但带 qa.status="failed" 0 泄漏) & 3d-3 (P1-R03)
+    eng_dl = gqa.GlossaryEngine(packs)
+    qa_fail_real = gqa.run_semantic_qa("厚度 ≥5 mm", "厚度 ≥5 mm", "Thickness ≤5 mm", "Thickness ≤5 mm", {}, [], eng_dl)
+    assert qa_fail_real["status"] == "failed"
+    dl_json = sdir / "docling_r3_p14.json"
     dl_json.write_text(json.dumps({
         "texts": [
-            {"label": "Heading", "text": "前下控制臂技术规范", "tgt_text": "Front Lower Control Arm Spec", "status": "done"},
-            {"label": "Body", "text": "厚度 ≥5 mm", "tgt_text": "Thickness ≤5 mm", "status": "failed", "note": "comparator_flip"},
+            {"label": "Heading", "text": "前下控制臂技术规范", "tgt_text": "Front Lower Control Arm Spec", "qa": {"status": "pass", "blockers": [], "warnings": []}},
+            {"label": "Body", "text": "厚度 ≥5 mm", "tgt_text": "Thickness ≤5 mm", "qa": qa_fail_real},
+            {"label": "Body", "text": "未验证草稿原文", "tgt_text": "UNVERIFIED_DRAFT_LEAK"},
         ],
         "tables": [{"data": {"table_cells": [
             {"text": "锁紧螺母", "tgt_text": "Lock Nut", "status": "done"},
-            {"text": "温度 -40 °C", "tgt_text": "Temperature 40 °C", "status": "failed", "note": "sign_lost"},
+            {"text": "厚度 ≥5 mm", "tgt_text": "Thickness ≤5 mm", "qa": qa_fail_real},
         ]}}],
     }, ensure_ascii=False), encoding="utf-8")
     dl_c_pdf = sdir / "dl_chrome.pdf"
-    dl_rc = rb.render_beautify(dl_c_pdf, input_path=dl_json, engine="chrome", layout="side-by-side", title="Docling P1-14")
-    assert dl_rc["coverage"]["failed_count"] == 2 and dl_rc["coverage"]["translated_rendered"] == 2 and dl_rc["coverage"]["missing_count"] == 0
+    dl_rc = rb.render_beautify(dl_c_pdf, input_path=dl_json, engine="chrome", layout="side-by-side", title="Docling P1-14 R3")
+    assert dl_rc["coverage"]["failed_count"] == 2 and dl_rc["coverage"]["translated_rendered"] == 2 and dl_rc["coverage"]["untranslated_fallback_rendered"] == 1 and dl_rc["coverage"]["missing_count"] == 0
     dl_html = Path(dl_rc["html"]).read_text(encoding="utf-8")
-    assert "Thickness ≤5 mm" not in dl_html and "Temperature 40 °C" not in dl_html and dl_html.count("[QA FAILED]") == 2
+    assert "Thickness ≤5 mm" not in dl_html and "UNVERIFIED_DRAFT_LEAK" not in dl_html and dl_html.count("[QA FAILED]") == 2
     if env["unlocked"]["L3_typst"] and env["unlocked"]["L2_pdf_pymupdf"]:
         import pymupdf  # type: ignore
         dl_t_pdf = sdir / "dl_typst.pdf"
-        dl_rt = rb.render_beautify(dl_t_pdf, input_path=dl_json, engine="typst", layout="side-by-side", title="Docling P1-14 Typst")
+        dl_rt = rb.render_beautify(dl_t_pdf, input_path=dl_json, engine="typst", layout="side-by-side", title="Docling P1-14 Typst R3")
         assert dl_rt["coverage"]["failed_count"] == 2 and dl_rt["coverage"]["translated_rendered"] == 2
         td2 = pymupdf.open(str(dl_t_pdf))
         t2_txt = "\n".join(td2[i].get_text("text") for i in range(len(td2)))
         td2.close()
-        assert "Thickness ≤5 mm" not in t2_txt and "Temperature 40 °C" not in t2_txt and "[QA FAILED]" in t2_txt
+        assert "Thickness ≤5 mm" not in t2_txt and "UNVERIFIED_DRAFT_LEAK" not in t2_txt and "[QA FAILED]" in t2_txt
     stale_pdf, stale_png = sdir / "r03_stale.pdf", sdir / "r03_stale.png"
     stale_pdf.write_bytes(b"%PDF-STALE-E2E"); stale_png.write_bytes(b"PNG-STALE-E2E")
     orig_rb_run = rb.subprocess.run
@@ -1707,7 +1728,7 @@ def run_scenario_5_large_pdf_api_qa(work_dir: Path, env: dict) -> dict:
     oj_ep.write_text(json.dumps(_batch_payload(b_ep, [{"item_id": f2_u["item_id"], "attempt_no": f2_u["attempt_no"], "tgt_masked": 'Front Lower Control Arm Rubber Bushing, 720h NSS (<x id="P1"/>)'}])), encoding="utf-8")
     assert mf.commit_batch(db_ep, oj_ep)["failed"] == 1, "P1-10 frozen snapshot MUST still block ISO 9227->NSS after pack files deleted!"
 
-    # 5d (P0-01 probe/next_batch + P1-01 跨库同名拒交 + P1-R02 --no-recover-running 不抢占 Agent running)
+    # 5d (P0-01 probe/next_batch + chdir 相对建库拒覆写 + P1-R02 --no-recover-running + P1-R04 重启 3 次累计派发=3)
     assert subprocess.run([sys.executable, str(SCRIPTS / "probe.py"), str(f_ep), "--out", str(f_ep)], capture_output=True, text=True, timeout=30).returncode != 0
     for bad_nb in (f_ep, db_ep):
         try:
@@ -1715,6 +1736,26 @@ def run_scenario_5_large_pdf_api_qa(work_dir: Path, env: dict) -> dict:
             raise AssertionError("P0-01 next_batch must block protected path")
         except RuntimeError:
             pass
+    cd_a, cd_b = sdir / "cd_a", sdir / "cd_b"
+    cd_a.mkdir(); cd_b.mkdir()
+    rel_x = cd_a / "spec.xlsx"
+    build_excel_inline_homograph(rel_x)
+    rel_sha = pr.sha256_file(rel_x)
+    rel_db = cd_a / "rel.sqlite"
+    orig_cwd = os.getcwd()
+    try:
+        os.chdir(cd_a)
+        ax.extract_xlsx(Path("spec.xlsx"), Path("rel.sqlite"), packs, "en", {})
+        os.chdir(cd_b)
+        try:
+            mf.next_batch(rel_db, 1, rel_x)
+            raise AssertionError("P0-01 chdir relative extract must refuse overwriting abs source")
+        except RuntimeError:
+            pass
+    finally:
+        os.chdir(orig_cwd)
+    assert pr.sha256_file(rel_x) == rel_sha
+
     db_nr = sdir / "r02_no_recover.sqlite"
     ax.extract_xlsx(f_ep, db_nr, packs, "en", {})
     b_ag = mf.next_batch(db_nr, 1, None)
@@ -1723,7 +1764,52 @@ def run_scenario_5_large_pdf_api_qa(work_dir: Path, env: dict) -> dict:
     ag_j = sdir / "ag_r02.json"
     ag_j.write_text(json.dumps(_batch_payload(b_ag, [{"item_id": b_ag["units"][0]["item_id"], "attempt_no": 1, "tgt_masked": "Part Code"}])), encoding="utf-8")
     assert mf.commit_batch(db_nr, ag_j)["committed"] == 1
-    report["checks"].append("5d_p0_01_and_p1_r02_no_recover_running_ok")
+
+    # P1-R04: 永久失败接口 + max_retries=2 连续启动 3 次，累计派发严格为 3（3 + 0 + 0）
+    db_r04 = sdir / "r04_persist.sqlite"
+    c_r04 = mf.open_db(db_r04, init=True)
+    mf.set_meta(c_r04, {"source_file": str(sdir / "r04.txt"), "source_sha256": "hr04", "target_lang": "en", "glossary_version": eng.version_tag})
+    mf.store_glossary_snapshot(c_r04, packs, {})
+    c_r04.execute(
+        "INSERT INTO items(item_id,file_path,file_hash,locator,header_context,column_role,src_text,src_masked,"
+        "dnt_map_json,matched_terms_json,translatable,preserve_reason,cache_key,glossary_version,status,attempt_no,updated_at) "
+        "VALUES('r04_1','r04.txt','hr04','L1','c','c','厚度 ≥5 mm','厚度 ≥5 mm','{}','[]',1,'','k1',?,'pending',0,?)",
+        (eng.version_tag, mf.now_iso()),
+    )
+    c_r04.commit(); c_r04.close()
+    hits_r04 = [0]
+
+    class _PermFailHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            hits_r04[0] += 1
+            ln = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(ln).decode("utf-8"))
+            payload = json.loads(req["messages"][1]["content"])
+            resp = {"choices": [{"message": {"content": json.dumps({"units": [
+                {"item_id": u["item_id"], "tgt_masked": "Thickness ≤5 mm"} for u in payload["units"]
+            ]})}}]}
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(raw))); self.end_headers()
+            self.wfile.write(raw)
+        def log_message(self, *_args):
+            pass
+
+    srv_r04 = HTTPServer(("127.0.0.1", 0), _PermFailHandler)
+    threading.Thread(target=srv_r04.serve_forever, daemon=True).start()
+    try:
+        old_k = os.environ.get("OPENAI_API_KEY")
+        os.environ["OPENAI_API_KEY"] = "test-placeholder-key"
+        try:
+            res_runs = [tapi.run_translation(db_r04, batch_size=10, concurrency=1, max_retries=2,
+                                             base_url=f"http://127.0.0.1:{srv_r04.server_port}/v1", model="mock-ep", mock_translator=False)
+                        for _ in range(3)]
+        finally:
+            if old_k is None: os.environ.pop("OPENAI_API_KEY", None)
+            else: os.environ["OPENAI_API_KEY"] = old_k
+    finally:
+        srv_r04.shutdown(); srv_r04.server_close()
+    assert [r["units_dispatched"] for r in res_runs] == [3, 0, 0] and hits_r04[0] == 3
+    report["checks"].append("5d_p0_01_chdir_p1_r02_and_p1_r04_persistent_retry_cap_ok")
 
     # P1-13: 160 连续缓存命中 + 第 161 条不同，全部 161 完成
     db_161 = sdir / "c161.sqlite"

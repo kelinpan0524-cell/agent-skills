@@ -4,12 +4,12 @@
 覆盖：
   1. 多层 JSON 词库合并（本次指定 > 行业包 > L0 工业底座）与首字索引最长覆盖匹配（支持快照字典加载）；
   2. <x id="P1"/> 禁译实体掩码/还原 + XML 合法性与 <r id>/<x id> 归属绑定校验；
-  3. 严格分级语义 QA：先剥离 <r> 标签并还原 XML 转义（如 &lt;5 mm），统一数学负号（−/–）与符号空白，
-     拦截空标签壳译文、正负号变动、严格 </>/≥/≤ 反转、基准值±公差篡改、参数互换与标准缩窄。
+  3. 严格分级语义 QA：剥离 <r> 标签并还原 XML 转义、统一 Unicode 空白与数学负号、过滤不可见控制字符（Cf），
+     拦截空壳/零宽空译文、仅剩编码缺正文、正负号变动、严格 </>/≥/≤ 反转、基准±公差篡改与标准缩窄。
 """
 from __future__ import annotations
 
-import argparse, hashlib, html, json, re, sys
+import argparse, hashlib, html, json, re, sys, unicodedata
 from collections import Counter
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -27,6 +27,8 @@ QUANT_RE = re.compile(
     rf"\s*(?P<unit>{UNIT_PATTERN})?"
 )
 XML_TAG_RE = re.compile(r"</?[rx]\b[^>]*>")
+X_PLACEHOLDER_RE = re.compile(r"<\s*x\s+id\s*=\s*['\"][^'\"]+['\"]\s*/\s*>")
+UNICODE_WS_RE = re.compile(r"[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\t]+")
 UNICODE_MINUS_TRANS = str.maketrans({"\u2212": "-", "\ufe63": "-", "\uff0d": "-"})
 LEADING_ENDASH_RE = re.compile(r"(?<![A-Za-z0-9.])[\u2013\u2014](?=[ \t]*\d)")
 ORDINAL_ZH_RE = re.compile(r"第[一二三四五六七八九十百0-9]+")
@@ -157,26 +159,42 @@ def _normalize_xml_bindings(text: str) -> tuple[bool, list[tuple[str, str]]]:
 
 
 def extract_visible_text(text: str) -> str:
-    """剥离 <r>/<x> 内联样式标签并还原 XML 转义（如 &lt;5 mm -> <5 mm），供可见文本判空与工程量核对。"""
+    """剥离 <r>/<x> 内联样式标签并还原 XML 转义（如 &lt;5 mm -> <5 mm）。"""
     if not text:
         return ""
     if "<r " in text or "</r>" in text or "<x " in text:
         try:
-            root = ET.fromstring(f"<seg>{text}</seg>")
-            return "".join(root.itertext())
+            return "".join(ET.fromstring(f"<seg>{text}</seg>").itertext())
         except ET.ParseError:
             return html.unescape(XML_TAG_RE.sub("", text))
     return text
 
 
+def strip_invisible(text: str) -> str:
+    """P1-12: 剔除所有 Unicode 格式控制字符（Cf，如 U+200B/U+200C/U+200D/U+FEFF/U+2060/U+00AD）与空白。"""
+    if not text:
+        return ""
+    return "".join(ch for ch in text if not ch.isspace() and unicodedata.category(ch) != "Cf")
+
+
+def has_translatable_body(masked_text: str, dnt_values: list[str] | None = None) -> bool:
+    """P1-12: 剥离 <r> 标签、<x id/> 占位符、受保护编码及不可见字符后，检查是否仍有真实字母/汉字正文。"""
+    if not masked_text:
+        return False
+    body = extract_visible_text(X_PLACEHOLDER_RE.sub(" ", masked_text))
+    for val in sorted((v for v in (dnt_values or []) if v), key=len, reverse=True):
+        body = body.replace(val, " ")
+    return any(ch.isalpha() for ch in strip_invisible(body))
+
+
 def _normalize_quant_text(text: str) -> str:
-    vis = extract_visible_text(text).translate(UNICODE_MINUS_TRANS)
+    vis = UNICODE_WS_RE.sub(" ", extract_visible_text(text)).translate(UNICODE_MINUS_TRANS)
     vis = LEADING_ENDASH_RE.sub("-", vis)
     return ORDINAL_ZH_RE.sub(" ", ORDINAL_EN_RE.sub(" ", vis))
 
 
 def extract_technical_quants(text: str) -> list[dict]:
-    """提取带正负号（含数学负号与符号空白）、严格/非严格比较符、直径符、基准±公差、范围或工程单位的技术量。"""
+    """提取带正负号（含 Unicode 空白与数学负号）、严格/非严格比较符、直径符、基准±公差、范围或工程单位的技术量。"""
     clean = _normalize_quant_text(text)
     out = []
     for m in QUANT_RE.finditer(clean):
@@ -194,8 +212,7 @@ def extract_technical_quants(text: str) -> list[dict]:
 
 
 def extract_plain_numbers(text: str) -> list[str]:
-    clean = _normalize_quant_text(text)
-    return [m.group(0).replace(",", "") for m in re.finditer(NUM_BODY, clean)]
+    return [m.group(0).replace(",", "") for m in re.finditer(NUM_BODY, _normalize_quant_text(text))]
 
 
 def _neutralize_term_num_diffs(src_raw: str, tgt_restored: str, matched_terms: list[dict]) -> tuple[str, str]:
@@ -244,8 +261,8 @@ def run_semantic_qa(
     src_raw: str, src_masked: str, tgt_masked: str, tgt_restored: str,
     dnt_map: dict[str, str], matched_terms: list[dict], engine: GlossaryEngine, target_lang: str = "en",
 ) -> dict:
-    if not isinstance(tgt_masked, str) or not tgt_masked.strip() or not isinstance(tgt_restored, str) or not tgt_restored.strip():
-        return {"status": "failed", "blockers": ["empty_translation: 译文为空或仅含空白字符"], "warnings": []}
+    if not isinstance(tgt_masked, str) or not strip_invisible(tgt_masked) or not isinstance(tgt_restored, str) or not strip_invisible(tgt_restored):
+        return {"status": "failed", "blockers": ["empty_translation: 译文为空或仅含空白/不可见字符"], "warnings": []}
 
     blockers: list[str] = []
     warnings: list[str] = []
@@ -265,16 +282,18 @@ def run_semantic_qa(
     if re.search(r"<\s*x\s+id\s*=", tgt_restored):
         blockers.append("placeholder_unrestored: 译文仍残留未还原占位符")
 
-    # P1-12: 剥离样式标签并还原占位符后，对实际可见文字再次判空（拦截 <r id="1"></r> 空壳译文）
+    # P1-12: 剥离样式标签并剔除 Cf 不可见字符后判空，并检查原文含可翻译正文时译文是否只剩受保护编码
     src_vis, tgt_vis = extract_visible_text(src_raw), extract_visible_text(tgt_restored)
-    if src_vis.strip() and not tgt_vis.strip():
-        blockers.append("empty_translation: 剥离样式标签后译文可见内容为空")
+    if strip_invisible(src_vis) and not strip_invisible(tgt_vis):
+        blockers.append("empty_translation: 剥离样式标签与不可见字符后译文可见内容为空")
+    elif has_translatable_body(src_masked, list(dnt_map.values())) and not has_translatable_body(tgt_masked, list(dnt_map.values())):
+        blockers.append("missing_translatable_body: 原文含可翻译正文，译文剔除受保护编码后无任何实际文字")
 
     for pid, orig_val in dnt_map.items():
         if re.sub(f"[{DIAMETER_CHARS}]", "Ø", orig_val) not in re.sub(f"[{DIAMETER_CHARS}]", "Ø", tgt_vis):
             blockers.append(f"dnt_missing({pid}): 缺失受保护编码 '{orig_val}'")
 
-    # 2. 技术参数/正负号/公差/比较符/单位顺序联合核对（已剥离样式标签并还原 XML 转义）
+    # 2. 技术参数/正负号/公差/比较符/单位顺序联合核对
     src_eff, tgt_eff = _neutralize_term_num_diffs(src_vis, tgt_vis, matched_terms)
     src_q, tgt_q = extract_technical_quants(src_eff), extract_technical_quants(tgt_eff)
     if src_q != tgt_q:
@@ -315,28 +334,26 @@ def run_semantic_qa(
 
 def _run_self_test(pack_paths: list[Path]) -> int:
     eng = GlossaryEngine(pack_paths)
-    # Q01 + P1-09 + P1-12（含 Word <r> XML 转义、数学负号 −、负号空白 - 40 °C、空样式壳 <r id="1"></r>）
-    for s_raw, s_m, t_m, t_r in (
-        ("A 10 mm，B 20 mm", "A 10 mm，B 20 mm", "A 20 mm, B 10 mm", "A 20 mm, B 10 mm"),
-        ("厚度 ≥5 mm", "厚度 ≥5 mm", "Thickness ≤5 mm", "Thickness ≤5 mm"),
-        ("厚度 <5 mm", "厚度 <5 mm", "Thickness >5 mm", "Thickness >5 mm"),
-        ('厚度 <r id="1">&lt;5 mm</r>', '厚度 <r id="1">&lt;5 mm</r>', 'Thickness <r id="1">&gt;5 mm</r>', 'Thickness <r id="1">&gt;5 mm</r>'),
-        ("温度 -40 °C", "温度 -40 °C", "Temperature 40 °C", "Temperature 40 °C"),
-        ("温度 \u221240 °C", "温度 \u221240 °C", "Temperature 40 °C", "Temperature 40 °C"),
-        ("温度 - 40 °C", "温度 - 40 °C", "Temperature 40 °C", "Temperature 40 °C"),
-        ("扭矩 85 ±5 N·m", "扭矩 85 ±5 N·m", "Torque 58 ±5 N·m", "Torque 58 ±5 N·m"),
-        ("警示", "警示", "   ", "   "),
-        ('注意事项<r id="1">危险</r>', '注意事项<r id="1">危险</r>', '<r id="1"></r>', '<r id="1"></r>'),
-        ("A", '<r id="1"><x id="P1"/></r><x id="P2"/>', '<r id="1"><x id="P2"/></r><x id="P1"/>', "A"),
+    # Q01 + P1-09（含 NBSP U+00A0 / NNBSP U+202F + 数学负号）+ P1-12（含 U+200B 与仅剩保护编码）
+    for s_raw, s_m, t_m, t_r, dnt in (
+        ("A 10 mm，B 20 mm", "A 10 mm，B 20 mm", "A 20 mm, B 10 mm", "A 20 mm, B 10 mm", {}),
+        ("厚度 ≥5 mm", "厚度 ≥5 mm", "Thickness ≤5 mm", "Thickness ≤5 mm", {}),
+        ("厚度 <5 mm", "厚度 <5 mm", "Thickness >5 mm", "Thickness >5 mm", {}),
+        ('厚度 <r id="1">&lt;5 mm</r>', '厚度 <r id="1">&lt;5 mm</r>', 'Thickness <r id="1">&gt;5 mm</r>', 'Thickness <r id="1">&gt;5 mm</r>', {}),
+        ("温度 -40 °C", "温度 -40 °C", "Temperature 40 °C", "Temperature 40 °C", {}),
+        ("温度 \u2212\u00a040 °C", "温度 \u2212\u00a040 °C", "Temperature 40 °C", "Temperature 40 °C", {}),
+        ("温度 \u2212\u202f40 °C", "温度 \u2212\u202f40 °C", "Temperature 40 °C", "Temperature 40 °C", {}),
+        ("扭矩 85 ±5 N·m", "扭矩 85 ±5 N·m", "Torque 58 ±5 N·m", "Torque 58 ±5 N·m", {}),
+        ("警示", "警示", "   ", "   ", {}),
+        ('注意事项<r id="1">危险</r>', '注意事项<r id="1">危险</r>', '<r id="1">\u200b</r>', '<r id="1">\u200b</r>', {}),
+        ("禁止使用 EPDM", '禁止使用 <x id="P1"/>', '<x id="P1"/>', "EPDM", {"P1": "EPDM"}),
+        ("A", '<r id="1"><x id="P1"/></r><x id="P2"/>', '<r id="1"><x id="P2"/></r><x id="P1"/>', "A", {}),
     ):
-        res = run_semantic_qa(s_raw, s_m, t_m, t_r, {}, [], eng)
+        res = run_semantic_qa(s_raw, s_m, t_m, t_r, dnt, [], eng)
         assert res["status"] == "failed", f"Expected blocker for {s_raw!r} -> {t_r!r}, got {res}"
-    # 正向通过：数学负号/带空白负号正确译为 -40 °C、Word XML 转义正确保留 <5 mm
-    assert run_semantic_qa("温度 \u221240 °C", "温度 \u221240 °C", "Temp -40 °C", "Temp -40 °C", {}, [], eng)["status"] == "pass"
-    assert run_semantic_qa("温度 - 40 °C", "温度 - 40 °C", "Temp -40 °C", "Temp -40 °C", {}, [], eng)["status"] == "pass"
-    assert run_semantic_qa('厚度 <r id="1">&lt;5 mm</r>', '厚度 <r id="1">&lt;5 mm</r>',
-                           'Thickness <r id="1">&lt;5 mm</r>', 'Thickness <r id="1">&lt;5 mm</r>', {}, [], eng)["status"] == "pass"
-    # P1-10 + P1-11 + Q02/Q03
+    assert run_semantic_qa("温度 \u2212\u00a040 °C", "温度 \u2212\u00a040 °C", "Temp -40 °C", "Temp -40 °C", {}, [], eng)["status"] == "pass"
+    assert run_semantic_qa("禁止使用 EPDM", '禁止使用 <x id="P1"/>', 'Do not use <x id="P1"/>', "Do not use EPDM", {"P1": "EPDM"}, [], eng)["status"] == "pass"
+    assert run_semantic_qa('厚度 <r id="1">&lt;5 mm</r>', '厚度 <r id="1">&lt;5 mm</r>', 'Thickness <r id="1">&lt;5 mm</r>', 'Thickness <r id="1">&lt;5 mm</r>', {}, [], eng)["status"] == "pass"
     if eng.dnt_rules:
         m_epdm, d_epdm = eng.mask_dnt("选用EPDM材料")
         assert "EPDM" in d_epdm.values() and run_semantic_qa("选用EPDM材料", m_epdm, "Use NBR rubber", "Use NBR rubber", d_epdm, [], eng)["status"] == "failed"
@@ -344,17 +361,14 @@ def _run_self_test(pack_paths: list[Path]) -> int:
         assert "ISO9227" in d_iso.values() and run_semantic_qa("按ISO9227试验", m_iso, f"NSS per {m_iso}", "NSS per ISO9227", d_iso, [], eng)["status"] == "failed"
     assert GlossaryEngine(pack_paths, {"发黑": "Black"}).version_tag != GlossaryEngine(pack_paths, {"发黑": "Black Oxide"}).version_tag
     assert run_semantic_qa("第一项：长度 1,000 mm，材质 A356-T6", '第一项：长度 1,000 mm，材质 <x id="P1"/>',
-                           '1st item: length 1000 mm, material <x id="P1"/>', '1st item: length 1000 mm, material A356-T6',
-                           {"P1": "A356-T6"}, [], eng)["status"] == "pass"
+                           '1st item: length 1000 mm, material <x id="P1"/>', '1st item: length 1000 mm, material A356-T6', {"P1": "A356-T6"}, [], eng)["status"] == "pass"
     t_full = eng.match_terms("全检及百分百检验") or [
         {"matched_surface": "全检", "matched_surfaces": ["全检", "百分百检验"], "zh": "全检", "aliases": ["百分百检验"],
          "en": "100% Inspection", "safe_short": "100% Insp.", "forbidden": [], "mandatory": False}
     ]
-    assert run_semantic_qa("全检及百分百检验", "全检及百分百检验", "100% Inspection and 100% Inspection",
-                           "100% Inspection and 100% Inspection", {}, t_full, eng)["status"] == "pass"
-    assert run_semantic_qa("全检，摆角 ≥28°", "全检，摆角 ≥28°", "100% Inspection, angle ≤28°",
-                           "100% Inspection, angle ≤28°", {}, t_full, eng)["status"] == "failed"
-    print("OK glossary_qa self-test passed (Q01/Q02/Q03/P1-09..12 R2 verified)")
+    assert run_semantic_qa("全检及百分百检验", "全检及百分百检验", "100% Inspection and 100% Inspection", "100% Inspection and 100% Inspection", {}, t_full, eng)["status"] == "pass"
+    assert run_semantic_qa("全检，摆角 ≥28°", "全检，摆角 ≥28°", "100% Inspection, angle ≤28°", "100% Inspection, angle ≤28°", {}, t_full, eng)["status"] == "failed"
+    print("OK glossary_qa self-test passed (Q01/Q02/Q03/P1-09..12 R3 verified)")
     return 0
 
 

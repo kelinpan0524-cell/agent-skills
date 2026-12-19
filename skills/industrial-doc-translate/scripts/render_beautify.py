@@ -18,7 +18,6 @@ import probe as pr  # noqa: E402
 
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 
-
 def find_typst() -> str | None:
     if os.environ.get("IDT_DISABLE_TYPST") == "1": return None
     hit = shutil.which("typst")
@@ -26,7 +25,6 @@ def find_typst() -> str | None:
     for cand in ("/opt/homebrew/bin/typst", "/usr/local/bin/typst"):
         if Path(cand).exists(): return cand
     return None
-
 
 def _atomic_write_text(dst: Path, content: str) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -37,7 +35,6 @@ def _atomic_write_text(dst: Path, content: str) -> None:
         os.replace(p, dst)
     except Exception:
         p.unlink(missing_ok=True); raise
-
 
 def _run_cmd_atomic(cmd_builder, dst: Path, timeout: int = 60) -> tuple[bool, str]:
     """先向全新临时文件渲染；仅当 returncode==0 且临时文件存在非空时才 os.replace 并返回 True。"""
@@ -53,14 +50,12 @@ def _run_cmd_atomic(cmd_builder, dst: Path, timeout: int = 60) -> tuple[bool, st
     except Exception as exc:
         p.unlink(missing_ok=True); return False, str(exc)
 
-
 def _section_of_locator(locator: str, header_ctx: str) -> str:
     if "!" in locator: return f"Sheet: {locator.split('!', 1)[0]}"
     m = re.match(r"^(?:p|page)[-_]?(\d+)", locator, re.IGNORECASE)
     if m: return f"Page {int(m.group(1))}"
     if "#" in locator: return locator.split("#", 1)[0]
     return header_ctx.strip()[:48] if header_ctx.strip() else "Document Content"
-
 
 def _make_item(idx: int, item_id: str, sec: str, loc: str, ctx: str, src: str, tgt: str, st: str, cov: str, note: str) -> dict:
     return {"idx": idx, "item_id": item_id, "section": sec, "locator": loc, "header_context": ctx,
@@ -71,42 +66,72 @@ def _resolve_status(src: str, raw_tgt, st: str, translatable: int = 1, qa_note: 
     """SQLite 与 Docling JSON 共用的状态白名单解析器（P1-14）：绝不放行 failed 或非白名单错误候选译文。"""
     if translatable == 0 or st == "preserved":
         return src, "preserved", "preserved", (preserve_reason or qa_note or "locked")
-    if st == "failed":
+    if st in ("failed", "fail", "error"):
         return f"[QA FAILED] {src}", "failed", "failed", f"QA FAILED: {qa_note or 'blocked_by_qa'}"
-    if st in mf.DELIVERABLE_STATUSES and raw_tgt is not None and str(raw_tgt).strip():
+    if st in mf.DELIVERABLE_STATUSES and raw_tgt is not None and mf.gqa.strip_invisible(str(raw_tgt)):
         return str(raw_tgt), st, "translated", qa_note
     return src, st, "fallback_untranslated", (qa_note or f"pending:{st}")
 
+def _page_of_row(locator: str, header_ctx: str) -> int | None:
+    if header_ctx.strip().startswith("{"):
+        try:
+            pg = json.loads(header_ctx).get("page")
+            if isinstance(pg, int): return pg
+        except Exception: pass
+    m = re.search(r"(?:^|#)(?:p|page)[-_]?(\d+)", locator, re.IGNORECASE)
+    return int(m.group(1)) if m else None
 
 def _load_from_sqlite(db_path: Path) -> tuple[dict, list[dict]]:
-    conn = mf.open_db(db_path)
-    meta = mf.get_meta(conn); fhash = meta.get("source_sha256", "")
-    rows = conn.execute("SELECT * FROM items WHERE file_hash=? ORDER BY rowid", (fhash,)).fetchall() if fhash \
-        else conn.execute("SELECT * FROM items ORDER BY rowid").fetchall()
+    conn = mf.open_db(db_path); meta = mf.get_meta(conn)
+    fhash, gver = meta.get("source_sha256", ""), meta.get("glossary_version", "")
+    sel_raw = (meta.get("selected_pages_json") or meta.get("pdf_selected_pages") or "").strip()
+    selected_pages = {int(p) for p in json.loads(sel_raw)} if sel_raw else None
+    rows = conn.execute("SELECT * FROM items WHERE file_hash=? AND status!='stale' ORDER BY rowid", (fhash,)).fetchall() if fhash \
+        else conn.execute("SELECT * FROM items WHERE status!='stale' ORDER BY rowid").fetchall()
     conn.close()
-    lang, items = meta.get("target_lang", "en"), []
-    for idx, r in enumerate(rows, 1):
-        qa = json.loads(r["qa_json"] or "{}")
-        qa_note = "; ".join(qa.get("blockers", []) + qa.get("warnings", []))
-        tgt, st, cov, note = _resolve_status(r["src_text"], r["tgt_text"], r["status"], int(r["translatable"]), qa_note, r["preserve_reason"] or "")
-        items.append(_make_item(idx, r["item_id"], _section_of_locator(r["locator"], r["header_context"]),
-                                r["locator"], r["header_context"], r["src_text"], tgt, st, cov, note))
+    lang, items, idx = meta.get("target_lang", "en"), [], 0
+    for r in rows:
+        rd = dict(r)
+        if gver and rd.get("glossary_version") and rd["glossary_version"] != gver: continue
+        if selected_pages is not None:
+            pg = _page_of_row(rd["locator"], rd["header_context"])
+            if pg is not None and pg not in selected_pages: continue
+        idx += 1
+        qa = json.loads(rd.get("qa_json") or "{}")
+        qa_blks = qa.get("blockers") if isinstance(qa.get("blockers"), list) else []
+        qa_warns = qa.get("warnings") if isinstance(qa.get("warnings"), list) else []
+        qa_note = "; ".join(str(x) for x in (qa_blks + qa_warns))
+        st = "failed" if (rd["status"] == "failed" or str(qa.get("status") or "").lower() in ("failed", "fail", "error") or qa_blks) else rd["status"]
+        tgt, st_out, cov, note = _resolve_status(rd["src_text"], rd["tgt_text"], st, int(rd["translatable"]), qa_note, rd.get("preserve_reason") or "")
+        items.append(_make_item(idx, rd["item_id"], _section_of_locator(rd["locator"], rd["header_context"]),
+                                rd["locator"], rd["header_context"], rd["src_text"], tgt, st_out, cov, note))
     src_file = meta.get("source_file", str(db_path))
     return {"source_kind": "sqlite", "source_file": src_file, "source_name": Path(src_file).name,
-            "target_lang": lang, "glossary_version": meta.get("glossary_version", "none")}, items
-
+            "target_lang": lang, "glossary_version": gver or "none"}, items
 
 def _resolve_docling_entry(entry: dict, src: str) -> tuple[str, str, str, str]:
     raw_tgt = entry.get("tgt_text")
-    has_st = "status" in entry and entry["status"] is not None and str(entry["status"]).strip() != ""
-    if has_st:
-        st = str(entry["status"]).strip()
-    else:
-        st = "done" if (raw_tgt is not None and str(raw_tgt).strip() and str(raw_tgt) != src) else "preserved"
+    raw_qa = entry.get("qa") if entry.get("qa") is not None else entry.get("qa_json")
+    if isinstance(raw_qa, str) and raw_qa.strip().startswith("{"):
+        try: raw_qa = json.loads(raw_qa)
+        except Exception: raw_qa = {}
+    qa = raw_qa if isinstance(raw_qa, dict) else {}
+    qa_st = str(qa.get("status") or "").strip().lower()
+    qa_blks = qa.get("blockers") if isinstance(qa.get("blockers"), list) else []
+    qa_warns = qa.get("warnings") if isinstance(qa.get("warnings"), list) else []
+    qa_note = str(entry.get("note", "")).strip() or "; ".join(str(x) for x in (qa_blks + qa_warns))
+    raw_st = entry.get("status")
+    st = str(raw_st).strip().lower() if (raw_st is not None and str(raw_st).strip()) else ""
     translatable = int(entry.get("translatable", 0 if st == "preserved" else 1))
-    qa = entry.get("qa") if isinstance(entry.get("qa"), dict) else {}
-    qa_note = str(entry.get("note", "")).strip() or "; ".join(qa.get("blockers", []) + qa.get("warnings", []))
-    return _resolve_status(src, raw_tgt, st, translatable, qa_note, str(entry.get("preserve_reason", "")))
+    if st in ("failed", "fail", "error") or qa_st in ("failed", "fail", "error") or len(qa_blks) > 0:
+        return _resolve_status(src, None, "failed", 1, qa_note)
+    if translatable == 0 or st == "preserved":
+        return _resolve_status(src, raw_tgt, "preserved", 0, qa_note, str(entry.get("preserve_reason", "")))
+    if st in mf.DELIVERABLE_STATUSES: return _resolve_status(src, raw_tgt, st, 1, qa_note)
+    if not st and qa_st in ("pass", "warn"): return _resolve_status(src, raw_tgt, "done" if qa_st == "pass" else "needs_review", 1, qa_note)
+    if not st and (raw_tgt is None or not str(raw_tgt).strip() or str(raw_tgt) == src):
+        return _resolve_status(src, src, "preserved", 0, qa_note, "source_only")
+    return _resolve_status(src, None, st or "unverified", 1, qa_note or "missing_qa_or_status")
 
 
 def _load_from_docling_json(path: Path, target_lang: str = "en") -> tuple[dict, list[dict]]:
@@ -151,14 +176,12 @@ def _load_from_markdown(path: Path, target_lang: str = "en") -> tuple[dict, list
     return {"source_kind": "markdown", "source_file": str(path), "source_name": path.name,
             "target_lang": target_lang, "glossary_version": "n/a"}, items
 
-
 def _group_sections(items: list[dict]) -> list[dict]:
     order, buckets = [], {}
     for it in items:
         if it["section"] not in buckets: order.append(it["section"]); buckets[it["section"]] = []
         buckets[it["section"]].append(it)
     return [{"name": s, "items": buckets[s]} for s in order]
-
 
 def _build_coverage_report(meta: dict, src_items: list[dict], rendered_ids: list[str]) -> dict:
     ren_set = set(rendered_ids)
@@ -174,7 +197,6 @@ def _build_coverage_report(meta: dict, src_items: list[dict], rendered_ids: list
     }
     assert report["missing_count"] == 0, f"覆盖校验失败！遗漏 {report['missing_count']} 项: {missing[:5]}"
     return report
-
 
 def _badge_cls(status: str) -> str:
     return {"done": "badge-done", "preserved": "badge-preserved", "failed": "badge-failed"}.get(status, "badge-warn")

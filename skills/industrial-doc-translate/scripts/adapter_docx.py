@@ -179,10 +179,10 @@ def extract_docx(
     docx_path: Path, db_path: Path, pack_paths: list[Path],
     target_lang: str = "en", extra_terms: dict[str, str] | None = None, include_textbox: bool = False,
 ) -> dict:
-    extra_terms = extra_terms or {}
+    extra_terms, src_abs = extra_terms or {}, str(docx_path.resolve())
     engine, fhash, ts = gqa.GlossaryEngine(pack_paths, extra_terms=extra_terms), pr.sha256_file(docx_path), mf.now_iso()
     conn = mf.open_db(db_path, init=True)
-    mf.assert_single_source(conn, fhash, str(docx_path))
+    mf.assert_single_source(conn, fhash, src_abs)
     mf.store_glossary_snapshot(conn, pack_paths, extra_terms)
     mf.invalidate_on_glossary_change(conn, engine.version_tag)
     node_map, seen_locs = {}, set()
@@ -207,27 +207,29 @@ def extract_docx(
                     ckey = mf.make_cache_key(src_text, target_lang, hctx, role, engine.version_tag)
                     conn.execute(
                         "INSERT INTO items(item_id,file_path,file_hash,locator,header_context,column_role,src_text,src_masked,"
-                        "dnt_map_json,matched_terms_json,translatable,preserve_reason,cache_key,status,updated_at) "
-                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(item_id) DO UPDATE SET "
+                        "dnt_map_json,matched_terms_json,translatable,preserve_reason,cache_key,glossary_version,status,updated_at) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(item_id) DO UPDATE SET "
                         "file_path=excluded.file_path,file_hash=excluded.file_hash,header_context=excluded.header_context,"
                         "column_role=excluded.column_role,src_text=excluded.src_text,src_masked=excluded.src_masked,"
                         "dnt_map_json=excluded.dnt_map_json,matched_terms_json=excluded.matched_terms_json,"
                         "translatable=excluded.translatable,preserve_reason=excluded.preserve_reason,cache_key=excluded.cache_key,"
+                        "glossary_version=excluded.glossary_version,"
                         "tgt_masked=CASE WHEN items.cache_key=excluded.cache_key AND items.translatable=excluded.translatable AND items.status='done' THEN items.tgt_masked ELSE NULL END,"
                         "tgt_text=CASE WHEN items.cache_key=excluded.cache_key AND items.translatable=excluded.translatable AND items.status='done' THEN items.tgt_text ELSE NULL END,"
                         "qa_json=CASE WHEN items.cache_key=excluded.cache_key AND items.translatable=excluded.translatable AND items.status='done' THEN items.qa_json ELSE '{}' END,"
                         "active_batch_id=CASE WHEN items.cache_key=excluded.cache_key AND items.translatable=excluded.translatable AND items.status='done' THEN items.active_batch_id ELSE '' END,"
+                        "qa_retry_count=CASE WHEN items.cache_key=excluded.cache_key AND items.translatable=excluded.translatable AND items.status='done' THEN items.qa_retry_count ELSE 0 END,"
                         "status=CASE WHEN items.cache_key=excluded.cache_key AND items.translatable=excluded.translatable AND items.status='done' THEN 'done' ELSE excluded.status END,"
                         "updated_at=excluded.updated_at",
-                        (f"{docx_path.name}#{loc}", str(docx_path), fhash, loc, hctx, role, src_text, src_masked,
+                        (f"{docx_path.name}#{loc}", src_abs, fhash, loc, hctx, role, src_text, src_masked,
                          json.dumps(dnt, ensure_ascii=False), json.dumps(matched, ensure_ascii=False),
-                         tr, reason, ckey, "pending" if tr else "preserved", ts),
+                         tr, reason, ckey, engine.version_tag, "pending" if tr else "preserved", ts),
                     )
                     node_map[loc] = {"part": part, "tagged_ids": sub["tagged_ids"], "groups": len(sub["groups"]), "textbox": is_txbx}
                     stats["extracted"] += 1; stats["translatable" if tr else "preserved_locked"] += 1
                     stats["textbox_items"] += int(is_txbx); stats["styled_items"] += int(bool(sub["tagged_ids"]))
     mf.set_meta(conn, {
-        "source_file": str(docx_path), "source_sha256": fhash, "target_lang": target_lang,
+        "source_file": src_abs, "source_sha256": fhash, "target_lang": target_lang,
         "glossary_version": engine.version_tag, "pack_paths": ",".join(str(p) for p in pack_paths),
         "extra_terms_json": json.dumps(extra_terms, ensure_ascii=False),
         "include_textbox": "1" if include_textbox else "0", "docx_node_map": json.dumps(node_map, ensure_ascii=False),
@@ -241,12 +243,17 @@ def _set_group_text(t_nodes: list, text: str) -> None:
         if idx == 0 and text and (text != text.strip() or "  " in text):
             ch.set(XML_SPACE, "preserve")
 
-def _apply_subseg(p_el, sub: dict, tgt_text: str, src_masked: str, tgt_masked: str, etree) -> tuple[bool, str]:
+def _apply_subseg(p_el, sub: dict, tgt_text: str, src_masked: str, tgt_masked: str, dnt_vals: list[str], etree) -> tuple[bool, str]:
     groups, tagged_ids = sub["groups"], sub["tagged_ids"]
-    orig_vis = "".join(g["text"] for g in groups).strip()
+    orig_vis = gqa.strip_invisible("".join(g["text"] for g in groups))
     if not tagged_ids:
         if "<r " in tgt_text or "</r>" in tgt_text: return False, "unexpected_r_tag_in_plain_paragraph"
-        if orig_vis and not tgt_text.strip(): return False, "empty_visible_translation"
+        if orig_vis and not gqa.strip_invisible(tgt_text): return False, "empty_visible_translation"
+        if gqa.has_translatable_body(src_masked, dnt_vals) and not (
+            (gqa.has_translatable_body(tgt_masked, dnt_vals) if "<x " in src_masked else True)
+            and gqa.has_translatable_body(tgt_text, dnt_vals)
+        ):
+            return False, "missing_translatable_body"
         _set_group_text(groups[0]["t_nodes"], tgt_text)
         return True, ""
     s_ok, s_bind = gqa._normalize_xml_bindings(src_masked)
@@ -254,7 +261,12 @@ def _apply_subseg(p_el, sub: dict, tgt_text: str, src_masked: str, tgt_masked: s
     if not t_ok or (s_ok and sorted(s_bind) != sorted(t_bind)): return False, "r_x_binding_validation_failed"
     try: seg_root = ET.fromstring(f"<seg>{tgt_text}</seg>")
     except ET.ParseError: return False, "tgt_r_tag_xml_malformed"
-    if orig_vis and not "".join(seg_root.itertext()).strip(): return False, "empty_visible_translation"
+    if orig_vis and not gqa.strip_invisible("".join(seg_root.itertext())): return False, "empty_visible_translation"
+    if gqa.has_translatable_body(src_masked, dnt_vals) and not (
+        (gqa.has_translatable_body(tgt_masked, dnt_vals) if "<x " in src_masked else True)
+        and gqa.has_translatable_body(tgt_text, dnt_vals)
+    ):
+        return False, "missing_translatable_body"
     children = list(seg_root)
     if any(ch.tag != "r" or len(ch) > 0 for ch in children): return False, "unexpected_or_nested_tag_in_tgt"
     got_ids = [ch.attrib.get("id", "") for ch in children]
@@ -324,7 +336,8 @@ def _sync_fallbacks(root, applied_choice: dict, choice_orig_texts: dict, etree) 
                     if not ok: ok_all = False; warnings.append({"reason": f"fallback_apply_failed:{rsn}", "subseg": s_i})
                 else:
                     vis = _strip_tags(entry[0])
-                    if not vis.strip(): ok_all = False; warnings.append({"reason": "fallback_empty_translation", "subseg": s_i})
+                    if not gqa.strip_invisible(vis) or (gqa.has_translatable_body(entry[1], entry[3]) and not gqa.has_translatable_body(vis, entry[3])):
+                        ok_all = False; warnings.append({"reason": "fallback_empty_or_missing_body", "subseg": s_i})
                     else: _set_group_text(fb_sub["groups"][0]["t_nodes"], vis)
             if ok_all: synced += 1
     return synced, warnings
@@ -370,11 +383,14 @@ def apply_docx(docx_path: Path, db_path: Path, out_path: Path, verify_libreoffic
     conn = mf.open_db(db_path); meta = mf.get_meta(conn)
     if meta.get("source_sha256") != fhash:
         conn.close(); raise RuntimeError("输入 Word 文件指纹与建单时不一致，拒绝回填！")
-    ph = ",".join("?" for _ in mf.DELIVERABLE_STATUSES)
-    rows = conn.execute(f"SELECT locator, src_masked, tgt_masked, tgt_text FROM items WHERE file_hash=? AND translatable=1 AND status IN ({ph})",
-                        (fhash, *mf.DELIVERABLE_STATUSES)).fetchall()
+    ph, gver = ",".join("?" for _ in mf.DELIVERABLE_STATUSES), meta.get("glossary_version", "")
+    rows = conn.execute(
+        f"SELECT locator, src_masked, tgt_masked, tgt_text, dnt_map_json FROM items WHERE file_hash=? AND translatable=1 AND status IN ({ph}) AND (glossary_version='' OR glossary_version=?)",
+        (fhash, *mf.DELIVERABLE_STATUSES, gver),
+    ).fetchall()
     conn.close()
-    trans = {r["locator"]: (r["tgt_text"], r["src_masked"], r["tgt_masked"] or "") for r in rows if r["tgt_text"] is not None}
+    trans = {r["locator"]: (r["tgt_text"], r["src_masked"], r["tgt_masked"] or "", list(json.loads(r["dnt_map_json"] or "{}").values()))
+             for r in rows if r["tgt_text"] is not None}
     inc_txbx, before_inv = meta.get("include_textbox") == "1", _snapshot_invariants(docx_path, etree)
     applied, fb_synced, fb_warnings, skipped, modified = 0, 0, [], [], {}
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -387,7 +403,7 @@ def apply_docx(docx_path: Path, db_path: Path, out_path: Path, verify_libreoffic
                     subsegs = _analyze_paragraph(p_el, fld_states.setdefault(story_id, [0]))
                     if is_txbx:
                         choice_orig[p_el] = [_norm_ws("".join(g["text"] for g in s["groups"])) for s in subsegs]
-                    p_by_idx: dict[int, tuple[str, str, str]] = {}
+                    p_by_idx: dict[int, tuple] = {}
                     for s_i, sub in enumerate(subsegs, 1):
                         loc = f"{p_loc}/s{s_i}" if len(subsegs) > 1 else p_loc
                         if loc not in trans: continue

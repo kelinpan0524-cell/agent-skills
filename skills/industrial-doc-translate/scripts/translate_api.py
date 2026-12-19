@@ -16,6 +16,7 @@ from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
+import glossary_qa as gqa  # noqa: E402
 import manifest as mf  # noqa: E402
 
 try:
@@ -118,7 +119,7 @@ def _validate_api_units(raw_units: object, expected_ids: set[str]) -> tuple[dict
             continue
         seen.add(iid)
         tgt = entry.get("tgt_masked")
-        if not isinstance(tgt, str) or not tgt.strip():
+        if not isinstance(tgt, str) or not gqa.strip_invisible(tgt):
             bad[iid] = "empty_or_non_string_translation"
         else:
             valid[iid] = tgt
@@ -230,30 +231,33 @@ def _mock_translate_batch(units: list[dict], target_lang: str, fail_once_ids: se
 
 def _queue_counts(db_path: Path) -> tuple[int, int]:
     conn = mf.open_db(db_path)
-    src_hash = mf.get_meta(conn).get("source_sha256", "").strip()
-    where_src = "file_hash=? AND " if src_hash else ""
-    params = (src_hash,) if src_hash else ()
-    pend = int(conn.execute(f"SELECT COUNT(*) FROM items WHERE {where_src}translatable=1 AND status IN ('pending', 'retry')", params).fetchone()[0])
-    running = int(conn.execute(f"SELECT COUNT(*) FROM items WHERE {where_src}translatable=1 AND status='running'", params).fetchone()[0])
+    w, wp = mf._scope_clause(mf.get_meta(conn))
+    pend = int(conn.execute(f"SELECT COUNT(*) FROM items WHERE {w}translatable=1 AND status IN ('pending', 'retry')", wp).fetchone()[0])
+    running = int(conn.execute(f"SELECT COUNT(*) FROM items WHERE {w}translatable=1 AND status='running'", wp).fetchone()[0])
     conn.close()
     return pend, running
 
 
-def _queue_failed_for_retry(db_path: Path, max_retries: int, retry_counts: dict[str, int]) -> dict[str, list[str]]:
+def _queue_failed_for_retry(db_path: Path, max_retries: int) -> dict[str, list[str]]:
+    """P1-R04: 使用持久化字段 items.qa_retry_count 限制 QA 重试预算，跨进程重启不归零。"""
+    if max_retries <= 0:
+        return {}
     conn = mf.open_db(db_path)
-    src_hash = mf.get_meta(conn).get("source_sha256", "").strip()
-    where_src = "file_hash=? AND " if src_hash else ""
+    w, wp = mf._scope_clause(mf.get_meta(conn))
     rows = conn.execute(
-        f"SELECT item_id, qa_json FROM items WHERE {where_src}translatable=1 AND status='failed'",
-        (src_hash,) if src_hash else (),
+        f"SELECT item_id, qa_json FROM items WHERE {w}translatable=1 AND status='failed' AND qa_retry_count < ?",
+        [*wp, max_retries],
     ).fetchall()
     feedback, ts = {}, mf.now_iso()
     for r in rows:
         iid = r["item_id"]
-        if retry_counts.get(iid, 0) < max_retries:
-            retry_counts[iid] = retry_counts.get(iid, 0) + 1
+        cur = conn.execute(
+            "UPDATE items SET status='retry', qa_retry_count=qa_retry_count+1, active_batch_id='', updated_at=? "
+            "WHERE item_id=? AND status='failed' AND qa_retry_count < ?",
+            (ts, iid, max_retries),
+        )
+        if cur.rowcount == 1:
             feedback[iid] = json.loads(r["qa_json"] or "{}").get("blockers") or ["previous_qa_failed"]
-            conn.execute("UPDATE items SET status='retry', active_batch_id='', updated_at=? WHERE item_id=? AND status='failed'", (ts, iid))
     conn.commit(); conn.close()
     return feedback
 
@@ -274,15 +278,16 @@ def run_translation(
     fail_ids: set[str] = set(mock_fail_once_ids or set())
     if mock_translator and mock_inject_qa_fail > 0:
         conn = mf.open_db(db_path)
+        w, wp = mf._scope_clause(mf.get_meta(conn))
         fail_ids.update(r["item_id"] for r in conn.execute(
-            "SELECT item_id FROM items WHERE translatable=1 AND status IN ('pending', 'retry') ORDER BY rowid LIMIT ?", (mock_inject_qa_fail,)
+            f"SELECT item_id FROM items WHERE {w}translatable=1 AND status IN ('pending', 'retry') ORDER BY rowid LIMIT ?",
+            [*wp, mock_inject_qa_fail],
         ).fetchall())
         conn.close()
 
     limiter = RateLimiter()
     batches_done = total_dispatched = total_committed = qa_retry_rounds = qa_retried_items = qa_fixed_on_retry = 0
     retried_ever: set[str] = set()
-    retry_counts: dict[str, int] = {}
     blocker_cache: dict[str, list[str]] = {}
 
     def _run_batch(batch_payload: dict) -> tuple[dict, dict[str, str]]:
@@ -337,7 +342,7 @@ def run_translation(
                 if run_left > 0 and recover_running:
                     recovered += mf.recover_running(db_path)["recovered_running"]
                     continue
-                fb = _queue_failed_for_retry(db_path, max_retries, retry_counts)
+                fb = _queue_failed_for_retry(db_path, max_retries)
                 if not fb:
                     break
                 qa_retry_rounds += 1

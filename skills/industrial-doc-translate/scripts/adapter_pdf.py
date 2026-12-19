@@ -140,10 +140,8 @@ def _select_preview_risk_pages(page_stats: list[dict]) -> tuple[list[int], dict[
     return sorted(used), picked
 
 
-def extract_pdf(
-    pdf_path: Path, db_path: Path, pack_paths: list[Path],
-    pages_spec: str = "all", target_lang: str = "en", extra_terms: dict[str, str] | None = None,
-) -> dict:
+def extract_pdf(pdf_path: Path, db_path: Path, pack_paths: list[Path],
+                pages_spec: str = "all", target_lang: str = "en", extra_terms: dict[str, str] | None = None) -> dict:
     pymupdf = _require_pymupdf()
     extra_terms = extra_terms or {}
     engine = gqa.GlossaryEngine(pack_paths, extra_terms=extra_terms)
@@ -153,13 +151,14 @@ def extract_pdf(
     needs_ocr_pages = [s["page"] for s in page_stats if s["needs_ocr"]]
     selected_pages, preview_map = _select_preview_risk_pages(page_stats) if pages_spec.strip().lower() == "preview-risk" else (_parse_page_spec(pages_spec, total_pages), {})
 
+    abs_pdf = str(pdf_path.resolve())
     conn = mf.open_db(db_path, init=True)
-    mf.assert_single_source(conn, fhash, str(pdf_path))
+    mf.assert_single_source(conn, fhash, abs_pdf)
     mf.invalidate_on_glossary_change(conn, engine.version_tag)
     mf.store_glossary_snapshot(conn, pack_paths, extra_terms)
     sel_json = json.dumps(selected_pages)
     mf.set_meta(conn, {
-        "source_file": str(pdf_path), "source_sha256": fhash, "target_lang": target_lang,
+        "source_file": abs_pdf, "source_sha256": fhash, "target_lang": target_lang,
         "glossary_version": engine.version_tag, "pack_paths": ",".join(str(p) for p in pack_paths),
         "extra_terms_json": json.dumps(extra_terms, ensure_ascii=False), "pdf_total_pages": str(total_pages),
         "pdf_selected_pages": sel_json, "selected_pages_json": sel_json, "needs_ocr": json.dumps(needs_ocr_pages),
@@ -186,20 +185,21 @@ def extract_pdf(
             ckey = mf.make_cache_key(text, target_lang, col_role, col_role, engine.version_tag)
             conn.execute(
                 "INSERT INTO items(item_id,file_path,file_hash,locator,header_context,column_role,src_text,src_masked,"
-                "dnt_map_json,matched_terms_json,translatable,preserve_reason,cache_key,status,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(item_id) DO UPDATE SET "
-                "header_context=excluded.header_context, column_role=excluded.column_role, src_masked=excluded.src_masked, "
-                "dnt_map_json=excluded.dnt_map_json, matched_terms_json=excluded.matched_terms_json, "
-                "translatable=excluded.translatable, preserve_reason=excluded.preserve_reason, cache_key=excluded.cache_key, "
+                "dnt_map_json,matched_terms_json,translatable,preserve_reason,cache_key,glossary_version,status,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(item_id) DO UPDATE SET "
+                "file_path=excluded.file_path, header_context=excluded.header_context, column_role=excluded.column_role, "
+                "src_masked=excluded.src_masked, dnt_map_json=excluded.dnt_map_json, matched_terms_json=excluded.matched_terms_json, "
+                "translatable=excluded.translatable, preserve_reason=excluded.preserve_reason, cache_key=excluded.cache_key, glossary_version=excluded.glossary_version, "
                 "tgt_masked=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.tgt_masked ELSE NULL END, "
                 "tgt_text=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.tgt_text ELSE NULL END, "
                 "qa_json=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.qa_json ELSE '{}' END, "
                 "active_batch_id=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.active_batch_id ELSE '' END, "
+                "qa_retry_count=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.qa_retry_count ELSE 0 END, "
                 "status=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN 'done' ELSE excluded.status END, "
                 "updated_at=excluded.updated_at",
-                (f"{pdf_path.name}#{locator}", str(pdf_path), fhash, locator, header_ctx, col_role, text, src_masked,
+                (f"{pdf_path.name}#{locator}", abs_pdf, fhash, locator, header_ctx, col_role, text, src_masked,
                  json.dumps(dnt_map, ensure_ascii=False), json.dumps(matched, ensure_ascii=False),
-                 translatable, preserve_reason, ckey, "pending" if translatable else "preserved", ts),
+                 translatable, preserve_reason, ckey, engine.version_tag, "pending" if translatable else "preserved", ts),
             )
             stats["extracted"] += 1; stats["translatable"] += translatable
     conn.commit(); conn.close(); doc.close()
@@ -275,8 +275,8 @@ def _write_overflow_html(out_path: Path, pdf_name: str, target_lang: str, record
 
 def apply_pdf(pdf_path: Path, db_path: Path, out_path: Path, overflow_html: Path | None = None) -> dict:
     pymupdf = _require_pymupdf()
-    mf.assert_safe_output_path(pdf_path, out_path)
-    if overflow_html is not None: mf.assert_safe_output_path(pdf_path, overflow_html)
+    mf.assert_safe_output_path(pdf_path, out_path); mf.assert_safe_output_path(db_path, out_path)
+    if overflow_html is not None: mf.assert_safe_output_path(pdf_path, overflow_html); mf.assert_safe_output_path(db_path, overflow_html)
     src_hash = pr.sha256_file(pdf_path)
     conn = mf.open_db(db_path)
     meta = mf.get_meta(conn)
@@ -286,10 +286,11 @@ def apply_pdf(pdf_path: Path, db_path: Path, out_path: Path, overflow_html: Path
     sel_raw = meta.get("selected_pages_json") or meta.get("pdf_selected_pages") or ""
     selected_pages_set = set(json.loads(sel_raw)) if sel_raw else None
     qmarks = ",".join("?" for _ in mf.DELIVERABLE_STATUSES)
+    gv_sql, gv_p = (" AND (glossary_version='' OR glossary_version=?)", (gl_ver,)) if gl_ver else ("", ())
     rows = conn.execute(
         f"SELECT locator, header_context, column_role, cache_key, src_text, tgt_text FROM items "
-        f"WHERE file_hash=? AND translatable=1 AND status IN ({qmarks}) ORDER BY rowid",
-        (src_hash, *mf.DELIVERABLE_STATUSES),
+        f"WHERE file_hash=? AND translatable=1 AND status IN ({qmarks}){gv_sql} ORDER BY rowid",
+        (src_hash, *mf.DELIVERABLE_STATUSES, *gv_p),
     ).fetchall()
     locked_rows = conn.execute("SELECT locator, header_context, src_text FROM items WHERE file_hash=? AND translatable=0 ORDER BY rowid", (src_hash,)).fetchall()
     conn.close()
@@ -406,10 +407,8 @@ def _run_cli(name: str, install_hint: str, cmd: list[str]) -> None:
         raise RuntimeError(f"{name} 执行失败 (code={proc.returncode}): {(proc.stderr or proc.stdout)[-800:]}")
 
 
-def run_babeldoc(
-    pdf_path: Path, out_dir: Path, pack_paths: list[Path], lang_in: str = "zh", lang_out: str = "en",
-    service: str = "openai", pages: str = "", extra_terms: dict[str, str] | None = None,
-) -> dict:
+def run_babeldoc(pdf_path: Path, out_dir: Path, pack_paths: list[Path], lang_in: str = "zh", lang_out: str = "en",
+                 service: str = "openai", pages: str = "", extra_terms: dict[str, str] | None = None) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     args = [str(pdf_path), "--lang-in", lang_in, "--lang-out", lang_out, "--output", str(out_dir)]
     if service: args.append(f"--{service.lstrip('-').lower()}")

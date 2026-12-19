@@ -67,7 +67,7 @@ def _atomic_path(dst: Path):
 def _deliverable_tgt(it: dict) -> tuple[str, str]:
     if int(it["translatable"]) == 0: return it["src_text"], "preserved"
     st = it.get("status", "pending")
-    if st in mf.DELIVERABLE_STATUSES and (it.get("tgt_text") or "").strip(): return str(it["tgt_text"]).strip(), "translated"
+    if st in mf.DELIVERABLE_STATUSES and gqa.strip_invisible(str(it.get("tgt_text") or "")): return str(it["tgt_text"]).strip(), "translated"
     if st == "failed": return f"[QA FAILED] {it['src_text']}", "failed"
     return f"[{st}] {it['src_text']}", "pending"
 
@@ -143,78 +143,77 @@ def _run_ocr(image_path: Path, ocr_mode: str, ocr_json: Path | None) -> list[dic
 
 def extract_image(image_path: Path, db_path: Path, pack_paths: list[Path], target_lang: str = "en",
                   extra_terms: dict[str, str] | None = None, ocr_mode: str = "auto", ocr_json: Path | None = None) -> dict:
-    extra_terms = extra_terms or {}
-    engine, fhash = gqa.GlossaryEngine(pack_paths, extra_terms=extra_terms), pr.sha256_file(image_path)
-    conn = mf.open_db(db_path, init=True)
+    extra_terms, src_abs = (extra_terms or {}), str(image_path.resolve())
+    engine, fhash, conn = gqa.GlossaryEngine(pack_paths, extra_terms=extra_terms), pr.sha256_file(image_path), mf.open_db(db_path, init=True)
     try:
-        mf.assert_single_source(conn, fhash, str(image_path))
-        mf.store_glossary_snapshot(conn, pack_paths, extra_terms)
-        mf.invalidate_on_glossary_change(conn, engine.version_tag)
-    except Exception:
-        conn.close(); raise
-    raw_boxes, img_arr, img_size = _run_ocr(image_path, ocr_mode, ocr_json), None, [0, 0]
-    try:
-        import numpy as np  # type: ignore
-        from PIL import Image  # type: ignore
-        with Image.open(image_path) as im:
-            has_a = im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info)
-            conv = im.convert("RGBA" if has_a else "RGB"); img_size, img_arr = list(conv.size), np.array(conv)
-    except ImportError: pass
-    avg_h = max(14.0, sum(max(1, b["bbox"][3] - b["bbox"][1]) for b in raw_boxes) / max(1, len(raw_boxes)))
-    raw_boxes.sort(key=lambda b: (int(b["bbox"][1] / max(10.0, avg_h * 0.55)), b["bbox"][0]))
-    ts, box_meta = mf.now_iso(), {}
-    stats = {"extracted": 0, "translatable": 0, "locked": 0, "overlap_danger": 0, "size_px": img_size}
-    for idx, b in enumerate(raw_boxes, 1):
-        norm_text, (x1, y1, x2, y2) = normalize_diameter(b["text"]), b["bbox"]
-        if img_size[0] > 0:
-            x1, y1 = max(0, min(img_size[0] - 1, x1)), max(0, min(img_size[1] - 1, y1))
-            x2, y2 = max(x1 + 1, min(img_size[0], x2)), max(y1 + 1, min(img_size[1], y2))
-        bbox = [x1, y1, x2, y2]
-        bg = {"overlap_danger": b["overlap_danger_hint"], "bg_std": 0.0, "pierce_ratio": 0.0, "diag_hits": 0,
-              "bg_color": [255, 255, 255], "bg_alpha": 255, "alpha_std": 0.0}
-        if img_arr is not None:
-            try: bg = _analyze_box_bg(img_arr, bbox); bg["overlap_danger"] = bool(bg["overlap_danger"] or b["overlap_danger_hint"])
-            except ImportError: pass
-        locked = is_locked_dimension_or_code(norm_text, engine)
-        trans, reason = (0, "locked_dimension_or_code") if locked else (1, "")
-        role = "locked_dimension_or_code" if locked else ("image_overlap_danger" if bg["overlap_danger"] else "image_clean_text")
-        locator, item_id = f"{image_path.name}#b{idx:03d}[{x1},{y1},{x2},{y2}]", f"{image_path.name}#b{idx:03d}"
-        src_masked, dnt_map = engine.mask_dnt(norm_text) if trans else (norm_text, {})
-        matched, ckey = (engine.match_terms(norm_text) if trans else []), mf.make_cache_key(norm_text, target_lang, "image_callout", role, engine.version_tag)
-        conn.execute(
-            "INSERT INTO items(item_id,file_path,file_hash,locator,header_context,column_role,src_text,src_masked,"
-            "dnt_map_json,matched_terms_json,translatable,preserve_reason,cache_key,status,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(item_id) DO UPDATE SET file_path=excluded.file_path,file_hash=excluded.file_hash,locator=excluded.locator,"
-            "column_role=excluded.column_role,src_text=excluded.src_text,src_masked=excluded.src_masked,dnt_map_json=excluded.dnt_map_json,"
-            "matched_terms_json=excluded.matched_terms_json,translatable=excluded.translatable,preserve_reason=excluded.preserve_reason,"
-            "cache_key=excluded.cache_key,"
-            "tgt_masked=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.tgt_masked ELSE NULL END,"
-            "tgt_text=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.tgt_text ELSE NULL END,"
-            "qa_json=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.qa_json ELSE '{}' END,"
-            "active_batch_id=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.active_batch_id ELSE '' END,"
-            "status=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN 'done' ELSE excluded.status END,updated_at=excluded.updated_at",
-            (item_id, str(image_path), fhash, locator, "image_callout", role, norm_text, src_masked,
-             json.dumps(dnt_map, ensure_ascii=False), json.dumps(matched, ensure_ascii=False), trans, reason, ckey, "pending" if trans else "preserved", ts),
-        )
-        box_meta[item_id] = {"idx": idx, "bbox": bbox, "quad": b.get("quad"), "score": b.get("score", 1.0), "locked": locked, **bg}
-        stats["extracted"] += 1; stats["locked" if locked else "translatable"] += 1; stats["overlap_danger"] += int(bool(bg["overlap_danger"]))
-    mf.set_meta(conn, {"source_file": str(image_path), "source_sha256": fhash, "source_kind": "image", "target_lang": target_lang,
-                       "glossary_version": engine.version_tag, "pack_paths": ",".join(str(p) for p in pack_paths),
-                       "extra_terms_json": json.dumps(extra_terms, ensure_ascii=False), "image_boxes_json": json.dumps(box_meta, ensure_ascii=False)})
-    conn.close(); return stats
+        mf.assert_single_source(conn, fhash, src_abs)
+        raw_boxes, img_arr, img_size = _run_ocr(image_path, ocr_mode, ocr_json), None, [0, 0]
+        mf.store_glossary_snapshot(conn, pack_paths, extra_terms); mf.invalidate_on_glossary_change(conn, engine.version_tag)
+        try:
+            import numpy as np  # type: ignore
+            from PIL import Image  # type: ignore
+            with Image.open(image_path) as im:
+                has_a = im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info)
+                conv = im.convert("RGBA" if has_a else "RGB"); img_size, img_arr = list(conv.size), np.array(conv)
+        except ImportError: pass
+        avg_h = max(14.0, sum(max(1, b["bbox"][3] - b["bbox"][1]) for b in raw_boxes) / max(1, len(raw_boxes)))
+        raw_boxes.sort(key=lambda b: (int(b["bbox"][1] / max(10.0, avg_h * 0.55)), b["bbox"][0]))
+        ts, box_meta = mf.now_iso(), {}
+        stats = {"extracted": 0, "translatable": 0, "locked": 0, "overlap_danger": 0, "size_px": img_size}
+        for idx, b in enumerate(raw_boxes, 1):
+            norm_text, (x1, y1, x2, y2) = normalize_diameter(b["text"]), b["bbox"]
+            if img_size[0] > 0:
+                x1, y1 = max(0, min(img_size[0] - 1, x1)), max(0, min(img_size[1] - 1, y1))
+                x2, y2 = max(x1 + 1, min(img_size[0], x2)), max(y1 + 1, min(img_size[1], y2))
+            bbox = [x1, y1, x2, y2]
+            bg = {"overlap_danger": b["overlap_danger_hint"], "bg_std": 0.0, "pierce_ratio": 0.0, "diag_hits": 0,
+                  "bg_color": [255, 255, 255], "bg_alpha": 255, "alpha_std": 0.0}
+            if img_arr is not None:
+                try: bg = _analyze_box_bg(img_arr, bbox); bg["overlap_danger"] = bool(bg["overlap_danger"] or b["overlap_danger_hint"])
+                except ImportError: pass
+            locked = is_locked_dimension_or_code(norm_text, engine)
+            trans, reason = (0, "locked_dimension_or_code") if locked else (1, "")
+            role = "locked_dimension_or_code" if locked else ("image_overlap_danger" if bg["overlap_danger"] else "image_clean_text")
+            locator, item_id = f"{image_path.name}#b{idx:03d}[{x1},{y1},{x2},{y2}]", f"{image_path.name}#b{idx:03d}"
+            src_masked, dnt_map = engine.mask_dnt(norm_text) if trans else (norm_text, {})
+            matched, ckey = (engine.match_terms(norm_text) if trans else []), mf.make_cache_key(norm_text, target_lang, "image_callout", role, engine.version_tag)
+            conn.execute(
+                "INSERT INTO items(item_id,file_path,file_hash,locator,header_context,column_role,src_text,src_masked,"
+                "dnt_map_json,matched_terms_json,translatable,preserve_reason,cache_key,glossary_version,status,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(item_id) DO UPDATE SET file_path=excluded.file_path,file_hash=excluded.file_hash,locator=excluded.locator,"
+                "column_role=excluded.column_role,src_text=excluded.src_text,src_masked=excluded.src_masked,dnt_map_json=excluded.dnt_map_json,"
+                "matched_terms_json=excluded.matched_terms_json,translatable=excluded.translatable,preserve_reason=excluded.preserve_reason,"
+                "cache_key=excluded.cache_key,glossary_version=excluded.glossary_version,"
+                "tgt_masked=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.tgt_masked ELSE NULL END,"
+                "tgt_text=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.tgt_text ELSE NULL END,"
+                "qa_json=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.qa_json ELSE '{}' END,"
+                "qa_retry_count=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.qa_retry_count ELSE 0 END,"
+                "active_batch_id=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.active_batch_id ELSE '' END,"
+                "status=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN 'done' ELSE excluded.status END,updated_at=excluded.updated_at",
+                (item_id, src_abs, fhash, locator, "image_callout", role, norm_text, src_masked,
+                 json.dumps(dnt_map, ensure_ascii=False), json.dumps(matched, ensure_ascii=False), trans, reason, ckey, engine.version_tag, "pending" if trans else "preserved", ts),
+            )
+            box_meta[item_id] = {"idx": idx, "bbox": bbox, "quad": b.get("quad"), "score": b.get("score", 1.0), "locked": locked, **bg}
+            stats["extracted"] += 1; stats["locked" if locked else "translatable"] += 1; stats["overlap_danger"] += int(bool(bg["overlap_danger"]))
+        mf.set_meta(conn, {"source_file": src_abs, "source_sha256": fhash, "source_kind": "image", "target_lang": target_lang,
+                           "glossary_version": engine.version_tag, "pack_paths": ",".join(str(p) for p in pack_paths),
+                           "extra_terms_json": json.dumps(extra_terms, ensure_ascii=False), "image_boxes_json": json.dumps(box_meta, ensure_ascii=False)})
+        return stats
+    finally: conn.close()
 
 def _load_image_items(db_path: Path, image_path: Path) -> tuple[dict, list[dict]]:
-    fhash, conn = pr.sha256_file(image_path), mf.open_db(db_path)
-    meta = mf.get_meta(conn)
+    fhash, conn = pr.sha256_file(image_path), mf.open_db(db_path); meta = mf.get_meta(conn)
     if meta.get("source_sha256") and meta["source_sha256"] != fhash:
         conn.close(); raise RuntimeError("输入图片 SHA-256 与建单时不一致，拒绝渲染以防跨文件错位！")
-    rows = conn.execute("SELECT * FROM items WHERE file_hash=? ORDER BY rowid", (fhash,)).fetchall(); conn.close()
-    bmeta, items = json.loads(meta.get("image_boxes_json", "{}")), []
+    rows = conn.execute("SELECT * FROM items WHERE file_hash=? AND status!='stale' ORDER BY rowid", (fhash,)).fetchall(); conn.close()
+    bmeta, gver, items = json.loads(meta.get("image_boxes_json", "{}")), meta.get("glossary_version", ""), []
     for r in rows:
-        info = dict(bmeta.get(r["item_id"], {}))
+        rd = dict(r)
+        if gver and rd.get("glossary_version") and rd["glossary_version"] != gver: continue
+        info = dict(bmeta.get(rd["item_id"], {}))
         if "bbox" not in info:
-            m = BBOX_LOC_RE.search(r["locator"]); info["bbox"] = [int(m.group(i)) for i in range(1, 5)] if m else [0, 0, 1, 1]
-        items.append({**dict(r), **info})
+            m = BBOX_LOC_RE.search(rd["locator"]); info["bbox"] = [int(m.group(i)) for i in range(1, 5)] if m else [0, 0, 1, 1]
+        items.append({**rd, **info})
     return meta, items
 
 def _chrome_screenshot(html_path: Path, png_path: Path, width: int, height: int, scale: int = 2) -> bool:
@@ -248,7 +247,8 @@ def render_three_piece(image_path: Path, db_path: Path, out_dir: Path) -> dict:
     meta, items = _load_image_items(db_path, image_path); out_dir.mkdir(parents=True, exist_ok=True)
     orig_copy = out_dir / f"01_original_untouched{image_path.suffix.lower() or '.png'}"
     annot_png, legend_html, legend_png = out_dir / "02_annotated_numbered.png", out_dir / "03_bilingual_legend.html", out_dir / "03_bilingual_legend.png"
-    for dst in (orig_copy, annot_png, legend_html, legend_png): mf.assert_safe_output_path(image_path, dst)
+    for dst in (orig_copy, annot_png, legend_html, legend_png):
+        for s in (image_path, db_path): mf.assert_safe_output_path(s, dst)
     with _atomic_path(orig_copy) as tmp_orig:
         shutil.copy2(image_path, tmp_orig); orig_sha, copy_sha = pr.sha256_file(image_path), pr.sha256_file(tmp_orig)
         assert orig_sha == copy_sha, f"原图拷贝 SHA-256 校验失败: {orig_sha} != {copy_sha}"
@@ -317,7 +317,7 @@ def render_inplace(image_path: Path, db_path: Path, out_path: Path, legend_out: 
     if out_path.suffix.lower() != ".png":
         raise RuntimeError(f"原位替字模式仅允许无损 .png 输出，拒绝有损路径 '{out_path.name}'（防止重编码破坏锁定区像素）！")
     sup_path = legend_out or (out_path.parent / f"{out_path.stem}_supplement_legend.html")
-    mf.assert_safe_output_path(image_path, out_path); mf.assert_safe_output_path(image_path, sup_path)
+    for s in (image_path, db_path): mf.assert_safe_output_path(s, out_path); mf.assert_safe_output_path(s, sup_path)
     meta, items = _load_image_items(db_path, image_path)
     with Image.open(image_path) as im:
         has_alpha = im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info)
@@ -369,7 +369,7 @@ def render_inplace(image_path: Path, db_path: Path, out_path: Path, legend_out: 
 
 def render_poster(image_path: Path, db_path: Path, out_path: Path, theme: str = "slate") -> dict:
     html_out = out_path.with_suffix(".html")
-    mf.assert_safe_output_path(image_path, out_path); mf.assert_safe_output_path(image_path, html_out)
+    for s in (image_path, db_path): mf.assert_safe_output_path(s, out_path); mf.assert_safe_output_path(s, html_out)
     meta, items = _load_image_items(db_path, image_path)
     target_lang, mime = meta.get("target_lang", "en"), mimetypes.guess_type(str(image_path))[0] or "image/png"
     data_uri = f"data:{mime};base64,{base64.b64encode(image_path.read_bytes()).decode('ascii')}"

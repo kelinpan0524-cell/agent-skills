@@ -12,12 +12,13 @@ import glossary_qa as gqa, manifest as mf, probe as pr  # noqa: E402
 MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 STR_LIT_RE = re.compile(r'"(?:""|[^"])*"')
 DYNAMIC_RE = re.compile(r"\b(?:INDIRECT|OFFSET)\s*\(|\[[^\]]+\]|#REF!", re.IGNORECASE)
-_SH = r"(?:(?P<sh>'[^']+'|[A-Za-z0-9_\u4e00-\u9fff]+)!)?"
-CELL_REF_RE = re.compile(rf"(?<![A-Za-z0-9_]){_SH}(?P<ac1>\$?)(?P<c1>[A-Z]{{1,3}})(?P<ar1>\$?)(?P<r1>\d+)(?::(?P<ac2>\$?)(?P<c2>[A-Z]{{1,3}})(?P<ar2>\$?)(?P<r2>\d+))?(?![A-Za-z0-9_(])")
-WHOLE_COL_RE = re.compile(rf"(?<![A-Za-z0-9_]){_SH}(?P<ac1>\$?)(?P<c1>[A-Z]{{1,3}}):(?P<ac2>\$?)(?P<c2>[A-Z]{{1,3}})(?![A-Za-z0-9_])")
-WHOLE_ROW_RE = re.compile(rf"(?<![A-Za-z0-9_]){_SH}(?P<ar1>\$?)(?P<r1>\d+):(?P<ar2>\$?)(?P<r2>\d+)(?![A-Za-z0-9_])")
-QUAL_NAME_RE = re.compile(r"(?<![A-Za-z0-9_])(?P<sh>'[^']+'|[A-Za-z0-9_\u4e00-\u9fff]+)!(?P<nm>[A-Za-z_\u4e00-\u9fff][A-Za-z0-9_.\u4e00-\u9fff]*)(?![A-Za-z0-9_(:!])")
-CELL_LIKE_RE = re.compile(r"^[A-Z]{1,3}\d+$")
+_SH = r"(?:(?P<sh>'[^']+'|\w+)!)?"
+CELL_REF_RE = re.compile(rf"(?<!\w){_SH}(?P<ac1>\$?)(?P<c1>[A-Z]{{1,3}})(?P<ar1>\$?)(?P<r1>\d+)(?::(?P<ac2>\$?)(?P<c2>[A-Z]{{1,3}})(?P<ar2>\$?)(?P<r2>\d+))?(?![\w(])")
+WHOLE_COL_RE = re.compile(rf"(?<!\w){_SH}(?P<ac1>\$?)(?P<c1>[A-Z]{{1,3}}):(?P<ac2>\$?)(?P<c2>[A-Z]{{1,3}})(?!\w)")
+WHOLE_ROW_RE = re.compile(rf"(?<!\w){_SH}(?P<ar1>\$?)(?P<r1>\d+):(?P<ar2>\$?)(?P<r2>\d+)(?!\w)")
+QUAL_NAME_RE = re.compile(r"(?<!\w)(?P<sh>'[^']+'|\w+)!(?P<nm>[^\W\d][\w.]*)(?![\w(!$])")
+CELL_LIKE_RE = re.compile(r"^[A-Za-z]{1,3}\d+$")
+COL_LIKE_RE = re.compile(r"^[A-Za-z]{1,3}$")
 DISPIMG_RE = re.compile(r'DISPIMG\s*\(\s*"([^"]+)"')
 PURE_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9\-_/.]{2,}$")
 
@@ -73,26 +74,28 @@ def _parse_formula_deps(
         sh, r1i, r2i = _split_sh(m, default_sheet), int(m.group("r1")), int(m.group("r2"))
         dep_rows.add((sh, max(1, min(r1i + (0 if m.group("ar1") else dr0), r2i + (0 if m.group("ar2") else dr0))),
                       max(1, max(r1i + (0 if m.group("ar1") else dr1), r2i + (0 if m.group("ar2") else dr1)))))
-    # 跨表显式命名范围（如 Calc 表的 Data!Status -> 查 Data 表局部 definedName 或全局名；无法解析则保守判定动态不安全）
+    # 跨表显式命名范围（支持俄/德/西/中/英 Unicode 名称如 Data!Статус；无法解析则保守判定动态不安全）
     for m in QUAL_NAME_RE.finditer(clean):
         sh, nm = m.group("sh").strip("'"), m.group("nm")
-        if CELL_LIKE_RE.fullmatch(nm): continue
-        nm_low = nm.lower()
-        hit = next((e for n, sc, e in defined_names if n == nm_low and sc == sh), None)
-        if hit is None: hit = next((e for n, sc, e in defined_names if n == nm_low and sc is None), None)
+        if CELL_LIKE_RE.fullmatch(nm) or (m.end() < len(clean) and clean[m.end()] == ":" and COL_LIKE_RE.fullmatch(nm)):
+            continue
+        nm_low, sh_low = nm.lower(), sh.lower()
+        hit = next(((sc, e) for n, sc, e in defined_names if n == nm_low and sc is not None and sc.lower() == sh_low), None)
+        if hit is None: hit = next(((sh, e) for n, sc, e in defined_names if n == nm_low and sc is None), None)
         if hit is None: return True
-        key = (sh, nm_low)
-        if key not in visited and _parse_formula_deps(hit, sh, defined_names, dep_cells, dep_cols, dep_rows, visited=visited | {key}):
+        hit_sh, hit_expr = hit
+        key = (hit_sh.lower(), nm_low)
+        if key not in visited and _parse_formula_deps(hit_expr, hit_sh, defined_names, dep_cells, dep_cols, dep_rows, visited=visited | {key}):
             return True
-    # 非限定命名范围（本表局部名优先于全局名，且跳过前带 ! 的跨表引用）
+    # 非限定命名范围（本表局部名优先于全局名，跳过前带 ! 的跨表引用，支持全 Unicode 名称）
     vis_dn: dict[str, tuple[str, str]] = {}
     for dn_low, dn_scope, dn_expr in defined_names:
         if dn_scope is None and dn_low not in vis_dn: vis_dn[dn_low] = (default_sheet, dn_expr)
-        elif dn_scope == default_sheet: vis_dn[dn_low] = (dn_scope, dn_expr)
+        elif dn_scope is not None and dn_scope.lower() == default_sheet.lower(): vis_dn[dn_low] = (dn_scope, dn_expr)
     for dn_low, (dn_sh, dn_expr) in vis_dn.items():
-        key = (dn_sh, dn_low)
+        key = (dn_sh.lower(), dn_low)
         if key in visited: continue
-        if re.search(rf"(?<![A-Za-z0-9_.!\u4e00-\u9fff]){re.escape(dn_low)}(?![A-Za-z0-9_(\u4e00-\u9fff])", clean, re.IGNORECASE):
+        if re.search(rf"(?<![\w.!]){re.escape(dn_low)}(?![\w(])", clean, re.IGNORECASE):
             if _parse_formula_deps(dn_expr, dn_sh, defined_names, dep_cells, dep_cols, dep_rows, visited=visited | {key}):
                 return True
     return False
@@ -248,9 +251,10 @@ def _scan_workbook_formulas(zf: zipfile.ZipFile):
     return sheet_xmls, dep_cells, dep_cols, dep_rows, dyn
 
 def extract_xlsx(xlsx_path: Path, db_path: Path, pack_paths: list[Path], target_lang: str, extra_terms: dict[str, str]) -> dict:
+    src_abs = str(xlsx_path.resolve())
     engine, fhash, ts = gqa.GlossaryEngine(pack_paths, extra_terms=extra_terms), pr.sha256_file(xlsx_path), mf.now_iso()
     conn = mf.open_db(db_path, init=True)
-    mf.assert_single_source(conn, fhash, str(xlsx_path))
+    mf.assert_single_source(conn, fhash, src_abs)
     mf.store_glossary_snapshot(conn, pack_paths, extra_terms)
     mf.invalidate_on_glossary_change(conn, engine.version_tag)
     dispimg_own, richdata_own = inspect_dispimg_ownership(xlsx_path), inspect_richdata_ownership(xlsx_path)
@@ -291,25 +295,27 @@ def extract_xlsx(xlsx_path: Path, db_path: Path, pack_paths: list[Path], target_
                     ckey = mf.make_cache_key(text, target_lang, hdr, role, engine.version_tag)
                     conn.execute(
                         "INSERT INTO items(item_id,file_path,file_hash,locator,header_context,column_role,src_text,src_masked,"
-                        "dnt_map_json,matched_terms_json,translatable,preserve_reason,cache_key,status,updated_at) "
-                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(item_id) DO UPDATE SET "
+                        "dnt_map_json,matched_terms_json,translatable,preserve_reason,cache_key,glossary_version,status,updated_at) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(item_id) DO UPDATE SET "
                         "file_path=excluded.file_path,file_hash=excluded.file_hash,header_context=excluded.header_context,"
                         "column_role=excluded.column_role,src_text=excluded.src_text,src_masked=excluded.src_masked,"
                         "dnt_map_json=excluded.dnt_map_json,matched_terms_json=excluded.matched_terms_json,"
                         "translatable=excluded.translatable,preserve_reason=excluded.preserve_reason,cache_key=excluded.cache_key,"
+                        "glossary_version=excluded.glossary_version,"
                         "tgt_masked=CASE WHEN items.cache_key=excluded.cache_key AND items.translatable=excluded.translatable AND items.status='done' THEN items.tgt_masked ELSE NULL END,"
                         "tgt_text=CASE WHEN items.cache_key=excluded.cache_key AND items.translatable=excluded.translatable AND items.status='done' THEN items.tgt_text ELSE NULL END,"
                         "qa_json=CASE WHEN items.cache_key=excluded.cache_key AND items.translatable=excluded.translatable AND items.status='done' THEN items.qa_json ELSE '{}' END,"
                         "active_batch_id=CASE WHEN items.cache_key=excluded.cache_key AND items.translatable=excluded.translatable AND items.status='done' THEN items.active_batch_id ELSE '' END,"
+                        "qa_retry_count=CASE WHEN items.cache_key=excluded.cache_key AND items.translatable=excluded.translatable AND items.status='done' THEN items.qa_retry_count ELSE 0 END,"
                         "status=CASE WHEN items.cache_key=excluded.cache_key AND items.translatable=excluded.translatable AND items.status='done' THEN 'done' ELSE excluded.status END,"
                         "updated_at=excluded.updated_at",
-                        (f"{xlsx_path.name}#{loc}", str(xlsx_path), fhash, loc, hdr, role, text, s_msk,
+                        (f"{xlsx_path.name}#{loc}", src_abs, fhash, loc, hdr, role, text, s_msk,
                          json.dumps(dnt, ensure_ascii=False), json.dumps(matched, ensure_ascii=False),
-                         tr, reason, ckey, "pending" if tr else "preserved", ts),
+                         tr, reason, ckey, engine.version_tag, "pending" if tr else "preserved", ts),
                     )
                     stats["extracted"] += 1; stats["translatable"] += tr
     mf.set_meta(conn, {
-        "source_file": str(xlsx_path), "source_sha256": fhash, "target_lang": target_lang,
+        "source_file": src_abs, "source_sha256": fhash, "target_lang": target_lang,
         "glossary_version": engine.version_tag, "pack_paths": ",".join(str(p) for p in pack_paths),
         "extra_terms_json": json.dumps(extra_terms, ensure_ascii=False), "unsafe_dynamic_formulas": "1" if dyn else "0",
     })
@@ -333,9 +339,11 @@ def apply_xlsx(xlsx_path: Path, db_path: Path, out_path: Path) -> dict:
     with zipfile.ZipFile(xlsx_path, "r") as zd: dyn_now = _scan_workbook_formulas(zd)[4]
     if meta.get("unsafe_dynamic_formulas") == "1" or dyn_now:
         conn.close(); raise RuntimeError("工作簿含 INDIRECT/OFFSET 动态引用公式，保守禁止原样回填，请改用 export-bilingual-xlsx 交付独立双语对照表！")
-    ph = ",".join("?" for _ in mf.DELIVERABLE_STATUSES)
-    rows = conn.execute(f"SELECT locator, src_text, tgt_text FROM items WHERE file_hash=? AND translatable=1 AND status IN ({ph})",
-                        (fhash, *mf.DELIVERABLE_STATUSES)).fetchall()
+    ph, gver = ",".join("?" for _ in mf.DELIVERABLE_STATUSES), meta.get("glossary_version", "")
+    rows = conn.execute(
+        f"SELECT locator, src_text, tgt_text FROM items WHERE file_hash=? AND translatable=1 AND status IN ({ph}) AND (glossary_version='' OR glossary_version=?)",
+        (fhash, *mf.DELIVERABLE_STATUSES, gver),
+    ).fetchall()
     conn.close()
     trans = {tuple(r["locator"].rsplit("!", 1)): (r["src_text"], r["tgt_text"]) for r in rows if "!" in r["locator"] and r["tgt_text"] is not None}
     orig_disp, orig_rich, orig_media = inspect_dispimg_ownership(xlsx_path), inspect_richdata_ownership(xlsx_path), _media_hashes(xlsx_path)
@@ -412,7 +420,8 @@ def export_bilingual_xlsx(xlsx_path: Path, db_path: Path, out_path: Path) -> dic
     fhash = pr.sha256_file(xlsx_path) if xlsx_path.exists() else meta.get("source_sha256", "")
     if xlsx_path.exists() and meta.get("source_sha256") and meta["source_sha256"] != fhash:
         conn.close(); raise RuntimeError("输入文件指纹与任务库不一致，拒绝导出！")
-    rows = conn.execute("SELECT * FROM items WHERE file_hash=? ORDER BY rowid", (fhash,)).fetchall(); conn.close()
+    gver = meta.get("glossary_version", "")
+    rows = conn.execute("SELECT * FROM items WHERE file_hash=? AND status!='stale' AND (glossary_version='' OR glossary_version=?) ORDER BY rowid", (fhash, gver)).fetchall(); conn.close()
     summary = mf.status_funnel(db_path)
     wb = openpyxl.Workbook(); ws = wb.active; ws.title = "双语对照"
     ws.append(["Sheet", "格号", "表头", "原文", "译文", "状态", "说明"])
