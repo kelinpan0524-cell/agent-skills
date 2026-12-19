@@ -26,12 +26,12 @@
 
 - **只切任务、不物理拆页**：`--pages preview-risk` 自动跳过封面目录抽选正文/密表/图文各 1 页，在完整原件副本按页回填并执行 `subset_fonts()` 压缩体积。
 - **副本试排与邻行保护闸门**：`apply` 保护与链接 `rect`、插图 `bbox` 或**任何其他未选中文字块/字符 bbox** 相交的区域（杜绝密表误擦邻行锁定数字）；先在临时空白页试排 `insert_htmlbox` 校验 `spare_height >= 0`、`scale >= 0.55`、`>= 5.0pt`，通过才采样底色回填，否则保留原文并写入 `--overflow-html`；写后重新抽字复核所有 `translatable=0` 锁定数字/件号 100% 存活。
-- **本机满血扩展**：支持 `export-babeldoc-glossary`、`run-babeldoc`（`pdf2zh_next`）与 `parse-docling`（`docling`）；扫描页标 `needs_ocr`。
+- **多模态优先与本机扩展**：扫描页（`needs_ocr`）、工程图纸与复杂扫描表格**默认优先交给豆包/宿主多模态视觉模型识图并结合 5 套工业词库翻译**；复杂多栏数字 PDF 支持 `export-babeldoc-glossary` 与 `run-babeldoc`（`pdf2zh_next`）；`parse-docling` 因强依赖 PyTorch 仅保留作纯离线手动兜底。
 
-## 四、图片翻译（`adapter_image.py`，4 档优先级）
+## 四、图片与扫描件翻译（多模态视觉模型优先，本地 OCR 仅作离线/坐标兜底）
 
-1. **第一优先：原图 + 外置双语对照表**（零毁图风险，本机与云电脑立即可用）。
-2. **第二优先：工程图三件套（`render-three-piece`）**：输出 ① `01_original_untouched`（强验 SHA-256 一致）+ ② `02_annotated_numbered.png`（高对比编号气泡，自动避让锁定尺寸区，`badge_overlaps_locked == 0`）+ ③ `03_bilingual_legend.html/png`；本机默认 `RapidOCR`（`∅/Φ/φ` 归一 `Ø`），云电脑支持 `--ocr json --ocr-json`。
+1. **首选默认路径（单图、大量图片与扫描 PDF 通用）**：直接由**豆包或宿主多模态视觉模型**结合 5 套工业词库识图翻译，交付「零改动原图 + 精排译文 / 左右双语对照 PDF」；遇到 10–50 张大量图片或多页扫描 PDF 时，按**每批 3–6 张/页分批处理并汇总**，不因图片多就退回本地 RapidOCR 或 PyTorch/Docling。
+2. **可选：工程图三件套（`render-three-piece`，仅需像素级气泡坐标或纯离线时使用）**：输出 ① `01_original_untouched`（强验 SHA-256 一致）+ ② `02_annotated_numbered.png`（高对比编号气泡，自动避让锁定尺寸区，`badge_overlaps_locked == 0`）+ ③ `03_bilingual_legend.html/png`；需坐标框时支持视觉模型输出的 `--ocr json --ocr-json` 或本机离线 `RapidOCR`（`∅/Φ/φ` 归一 `Ø`）。
 3. **第二优先：宣传图美化重排（`render-poster`）**：原图 base64 原样嵌入，经 Chrome 模板出 2× 高清 PNG，不篡改主体。
 4. **第三优先：白底纯色区无损原位替字（`render-inplace`）**：
    - 仅限输出无损 `.png`（拒绝 `.jpg`/`.jpeg` 防止有损重编码污染锁定区），完整保留输入 `RGBA` 透明通道；
