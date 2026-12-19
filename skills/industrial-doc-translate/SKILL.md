@@ -6,6 +6,9 @@ author: Kelin Pan (kelinpan0524-cell), Antigravity
 license: MIT
 platforms: [macos, linux, windows]
 metadata:
+  version: "1.1.1"
+  display_name: 禾田多格式与图纸翻译
+  display_description: 面向汽配与制造业的中/英/德/西/俄五语多格式翻译（内置 250 条工业词库），支持 Word/Excel/PDF/云文档原样直翻（保公式样式）与美化双语对照，工程图纸、大量图片与扫描件默认优先走豆包多模态视觉识图（零 PyTorch/Docling 依赖）。
   hermes:
     tags: [翻译, 制造业, 汽配, 术语, 多格式, Excel, PDF, Word, 图片]
     related_skills: []
