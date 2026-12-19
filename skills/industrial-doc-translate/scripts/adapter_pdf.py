@@ -2,14 +2,14 @@
 """
 PDF 安全适配器（原样副本试排 + 风险抽样 + BabelDOC / Docling 独立调度）。
 核心红线：
-  1. 绝不物理切分原 PDF，完整原件副本写回以确保跨页链接与 TOC 目录书签 100% 保留；
-  2. 写回前在临时空白页副本试排 insert_htmlbox(scale_low=0.0)，仅 spare_height>=0 且 scale>=0.55 才擦写；
-  3. 溢出、缩字过小或与链接/插图冲突的块保留原文不动，统一汇总写入外置双语对照 HTML；
-  4. 写后强制 subset_fonts() + garbage=3/deflate 瘦身，并复核页数、链接数与书签数。
+  1. 绝不覆写原件（P0-01 路径检查 + 临时文件验收后原子替换）与单源单库门禁（P1-01）；
+  2. 绝不物理拆页，完整原件副本写回以确保跨页链接与 TOC 目录书签 100% 保留；
+  3. 擦除前双重检查链接/插图/邻近文字块与字符交叠（P1-07）并在空白副本试排（spare>=0, scale>=0.55, eff>=5pt）；
+  4. 写后强制 subset_fonts() 瘦身，复核页数、链接数、书签数及全部锁定数字/件号 100% 存活。
 """
 from __future__ import annotations
 
-import argparse, csv, html, json, re, shutil, subprocess, sys
+import argparse, csv, html, json, os, re, shutil, subprocess, sys
 from collections import Counter
 from pathlib import Path
 
@@ -24,7 +24,6 @@ PURE_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9\-_/.]{2,}$")
 PURE_NUM_RE = re.compile(r"^[\s\d.,+\-±~/%°℃Ø∅Φφ≥≤<>×x*():#]+$")
 LOCATOR_RE = re.compile(r"^p(\d+)#b(\d+)$")
 TOC_HINT_RE = re.compile(r"(?:目录|目\s*录|\bcontents\b|\.{4,}|·{4,})", re.IGNORECASE)
-RTL_LANGS = ("ar", "he", "fa", "ur")
 
 
 def _require_pymupdf():
@@ -32,9 +31,7 @@ def _require_pymupdf():
         import pymupdf  # type: ignore
         return pymupdf
     except ImportError as exc:
-        raise RuntimeError(
-            "当前环境缺少 pymupdf，无法执行 PDF 抽字/试排；请运行 `bash scripts/doctor.sh --setup core` 安装。"
-        ) from exc
+        raise RuntimeError("当前环境缺少 pymupdf，请运行 `bash scripts/doctor.sh --setup core` 安装。") from exc
 
 
 def _find_cli(name: str) -> str | None:
@@ -43,13 +40,11 @@ def _find_cli(name: str) -> str | None:
 
 def _parse_page_spec(spec: str, total_pages: int) -> list[int]:
     spec = spec.strip().lower()
-    if spec in ("", "all"):
-        return list(range(1, total_pages + 1))
+    if spec in ("", "all"): return list(range(1, total_pages + 1))
     pages: set[int] = set()
     for part in (p.strip() for p in spec.split(",") if p.strip()):
         if "-" in part:
-            a, b = part.split("-", 1)
-            pages.update(range(max(1, int(a)), min(total_pages, int(b)) + 1))
+            a, b = part.split("-", 1); pages.update(range(max(1, int(a)), min(total_pages, int(b)) + 1))
         elif 1 <= int(part) <= total_pages:
             pages.add(int(part))
     return sorted(pages)
@@ -81,37 +76,51 @@ def _split_visual_blocks(raw_blocks: list[dict]) -> list[dict]:
     return sorted(out, key=lambda b: (round(float(b["bbox"][1]), 1), round(float(b["bbox"][0]), 1)))
 
 
+def _extract_block_meta(block: dict) -> tuple[str, float, str, bool]:
+    lines_out, size_w, color_w, bold_c, total_c = [], [], Counter(), 0, 0
+    for ln in block.get("lines", []):
+        spans = []
+        for sp in ln.get("spans", []):
+            if not (t := sp.get("text", "")):
+                continue
+            spans.append(t)
+            if (n := len(t.strip())):
+                size_w.append((float(sp.get("size", 10.0)), n)); color_w[int(sp.get("color", 0))] += n
+                total_c += n; bold_c += n if (int(sp.get("flags", 0)) & 16) else 0
+        if (j := "".join(spans).strip()):
+            lines_out.append(j)
+    merged = ""
+    for ln in lines_out:
+        merged += ("" if (merged and "\u4e00" <= merged[-1] <= "\u9fff" and "\u4e00" <= ln[0] <= "\u9fff") else (" " if merged else "")) + ln
+    fs = (sum(s * w for s, w in size_w) / sum(w for _, w in size_w)) if size_w else 10.0
+    return merged.strip(), round(fs, 2), f"#{color_w.most_common(1)[0][0] if color_w else 0:06x}", (total_c > 0 and bold_c / total_c >= 0.6)
+
+
 def _analyze_pages(doc) -> list[dict]:
-    """扫描全本页面特征：数字文本层 vs 扫描/SHX 轮廓页、块密度、绘图线与图片占比。"""
     stats: list[dict] = []
     for idx in range(len(doc)):
-        page = doc[idx]
+        page, p_no = doc[idx], idx + 1
         p_area = max(page.rect.width * page.rect.height, 1.0)
-        vblocks = _split_visual_blocks(page.get_text("dict").get("blocks", []))
-        texts = [t for b in vblocks if (t := _extract_block_meta(b)[0])]
+        texts = [t for b in _split_visual_blocks(page.get_text("dict").get("blocks", [])) if (t := _extract_block_meta(b)[0])]
         full_txt = "\n".join(texts)
         char_cnt = len(re.sub(r"\s+", "", full_txt))
         img_infos = page.get_image_info(xrefs=False)
         img_cnt = max(len(img_infos), len(page.get_images(full=True)))
-        max_img_cover = max((max(0.0, (im["bbox"][2] - im["bbox"][0]) * (im["bbox"][3] - im["bbox"][1])) / p_area
-                             for im in img_infos if im.get("bbox") and len(im["bbox"]) == 4), default=0.0)
-        draw_cnt, link_cnt, p_no = len(page.get_drawings()), len(page.get_links()), idx + 1
-        has_text = char_cnt >= 15 or (char_cnt > 0 and max_img_cover < 0.70 and draw_cnt < 80)
+        max_cov = max((max(0.0, (im["bbox"][2] - im["bbox"][0]) * (im["bbox"][3] - im["bbox"][1])) / p_area
+                       for im in img_infos if im.get("bbox") and len(im["bbox"]) == 4), default=0.0)
+        draw_cnt, link_cnt = len(page.get_drawings()), len(page.get_links())
+        has_text = char_cnt >= 15 or (char_cnt > 0 and max_cov < 0.70 and draw_cnt < 80)
         is_front = (p_no == 1 and (char_cnt < 180 or len(texts) <= 6)) or (p_no <= 4 and (link_cnt >= 3 or bool(TOC_HINT_RE.search(full_txt))))
-        stats.append({
-            "page": p_no, "has_text": has_text, "needs_ocr": (not has_text) and (img_cnt > 0 or draw_cnt > 10),
-            "is_front_matter": is_front, "char_cnt": char_cnt, "block_cnt": len(texts),
-            "short_blocks": sum(1 for t in texts if len(t) <= 24),
-            "avg_block_chars": (char_cnt / len(texts)) if texts else 0.0, "img_cnt": img_cnt, "draw_cnt": draw_cnt,
-        })
+        stats.append({"page": p_no, "has_text": has_text, "needs_ocr": (not has_text) and (img_cnt > 0 or draw_cnt > 10),
+                      "is_front_matter": is_front, "char_cnt": char_cnt, "block_cnt": len(texts),
+                      "short_blocks": sum(1 for t in texts if len(t) <= 24),
+                      "avg_block_chars": (char_cnt / len(texts)) if texts else 0.0, "img_cnt": img_cnt, "draw_cnt": draw_cnt})
     return stats
 
 
 def _select_preview_risk_pages(page_stats: list[dict]) -> tuple[list[int], dict[str, int]]:
-    """智能风险抽样：1 页含图混排 + 1 页最密集表格/高块密度 + 1 页普通正文（自动避开封面/目录）。"""
     cands = [s for s in page_stats if s["has_text"] and not s["is_front_matter"]]
-    if len(cands) < 3:
-        cands = [s for s in page_stats if s["has_text"]] or list(page_stats)
+    if len(cands) < 3: cands = [s for s in page_stats if s["has_text"]] or list(page_stats)
     if len(cands) <= 3:
         chosen = sorted(s["page"] for s in cands)
         return chosen, {f"sample_{i+1}": p for i, p in enumerate(chosen)}
@@ -124,34 +133,11 @@ def _select_preview_risk_pages(page_stats: list[dict]) -> tuple[list[int], dict[
         ("body_prose", lambda s: (s["avg_block_chars"] * 1.4 + min(s["char_cnt"], 1600) * 0.25 - min(s["draw_cnt"], 60) * 0.6, -s["img_cnt"], s["page"])),
     ):
         if (rem := [s for s in cands if s["page"] not in used]):
-            p = max(rem, key=scorer)["page"]
-            picked[key] = p; used.add(p)
+            p = max(rem, key=scorer)["page"]; picked[key] = p; used.add(p)
     while len(used) < 3 and (rem := [s for s in cands if s["page"] not in used]):
         p = max(rem, key=lambda s: (s["draw_cnt"] + s["block_cnt"], s["page"]))["page"]
         picked[f"extra_complex_{len(used)+1}"] = p; used.add(p)
     return sorted(used), picked
-
-
-def _extract_block_meta(block: dict) -> tuple[str, float, str, bool]:
-    lines_out, size_w, color_w, bold_c, total_c = [], [], Counter(), 0, 0
-    for ln in block.get("lines", []):
-        spans = []
-        for sp in ln.get("spans", []):
-            if not (t := sp.get("text", "")):
-                continue
-            spans.append(t)
-            if (n := len(t.strip())):
-                size_w.append((float(sp.get("size", 10.0)), n))
-                color_w[int(sp.get("color", 0))] += n
-                total_c += n; bold_c += n if (int(sp.get("flags", 0)) & 16) else 0
-        if (j := "".join(spans).strip()):
-            lines_out.append(j)
-    merged = ""
-    for ln in lines_out:
-        sep = "" if (merged and "\u4e00" <= merged[-1] <= "\u9fff" and "\u4e00" <= ln[0] <= "\u9fff") else (" " if merged else "")
-        merged += sep + ln
-    fs = (sum(s * w for s, w in size_w) / sum(w for _, w in size_w)) if size_w else 10.0
-    return merged.strip(), round(fs, 2), f"#{color_w.most_common(1)[0][0] if color_w else 0:06x}", (total_c > 0 and bold_c / total_c >= 0.6)
 
 
 def extract_pdf(
@@ -162,17 +148,14 @@ def extract_pdf(
     extra_terms = extra_terms or {}
     engine = gqa.GlossaryEngine(pack_paths, extra_terms=extra_terms)
     fhash = pr.sha256_file(pdf_path)
-
     doc = pymupdf.open(str(pdf_path))
-    total_pages = len(doc)
-    page_stats = _analyze_pages(doc)
+    total_pages, page_stats = len(doc), _analyze_pages(doc)
     needs_ocr_pages = [s["page"] for s in page_stats if s["needs_ocr"]]
-    if pages_spec.strip().lower() == "preview-risk":
-        selected_pages, preview_map = _select_preview_risk_pages(page_stats)
-    else:
-        selected_pages, preview_map = _parse_page_spec(pages_spec, total_pages), {}
+    selected_pages, preview_map = _select_preview_risk_pages(page_stats) if pages_spec.strip().lower() == "preview-risk" else (_parse_page_spec(pages_spec, total_pages), {})
 
     conn = mf.open_db(db_path, init=True)
+    mf.assert_single_source(conn, fhash, str(pdf_path))
+    mf.store_glossary_snapshot(conn, pack_paths, extra_terms)
     mf.set_meta(conn, {
         "source_file": str(pdf_path), "source_sha256": fhash, "target_lang": target_lang,
         "glossary_version": engine.version_tag, "pack_paths": ",".join(str(p) for p in pack_paths),
@@ -180,21 +163,18 @@ def extract_pdf(
         "pdf_selected_pages": json.dumps(selected_pages), "needs_ocr": json.dumps(needs_ocr_pages),
         "preview_risk_selection": json.dumps(preview_map, ensure_ascii=False),
     })
-
     ts = mf.now_iso()
     stats = {"total_pages": total_pages, "selected_pages": selected_pages, "needs_ocr": needs_ocr_pages,
              "preview_risk_selection": preview_map, "extracted": 0, "translatable": 0, "preserved_locked": 0}
     for p_no in selected_pages:
-        tblocks = _split_visual_blocks(doc[p_no - 1].get_text("dict").get("blocks", []))
         b_idx = 0
-        for b in tblocks:
+        for b in _split_visual_blocks(doc[p_no - 1].get_text("dict").get("blocks", [])):
             text, fs, color_hex, is_bold = _extract_block_meta(b)
             if not text:
                 continue
             b_idx += 1
             bbox = [round(float(v), 2) for v in b["bbox"]]
             locator = f"p{p_no:03d}#b{b_idx:03d}"
-            item_id = f"{pdf_path.name}#{locator}"
             col_role = "pdf_heading" if (fs >= 13.5 or (is_bold and len(text) <= 40)) else ("pdf_cell" if (bbox[2] - bbox[0]) < 140 else "pdf_body")
             header_ctx = json.dumps({"page": p_no, "block": b_idx, "bbox": bbox, "font_size": fs, "color": color_hex, "bold": is_bold}, ensure_ascii=False)
             translatable, preserve_reason = (0, "pure_code_or_number_locked") if (PURE_CODE_RE.match(text) or PURE_NUM_RE.match(text)) else (1, "")
@@ -207,34 +187,34 @@ def extract_pdf(
                 "dnt_map_json,matched_terms_json,translatable,preserve_reason,cache_key,status,updated_at) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(item_id) DO UPDATE SET "
                 "header_context=excluded.header_context, column_role=excluded.column_role, src_masked=excluded.src_masked, "
-                "dnt_map_json=excluded.dnt_map_json, matched_terms_json=excluded.matched_terms_json, cache_key=excluded.cache_key, "
+                "dnt_map_json=excluded.dnt_map_json, matched_terms_json=excluded.matched_terms_json, "
+                "translatable=excluded.translatable, preserve_reason=excluded.preserve_reason, cache_key=excluded.cache_key, "
+                "tgt_masked=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.tgt_masked ELSE NULL END, "
+                "tgt_text=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.tgt_text ELSE NULL END, "
+                "qa_json=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.qa_json ELSE '{}' END, "
+                "attempt_no=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN items.attempt_no ELSE 0 END, "
                 "status=CASE WHEN items.cache_key=excluded.cache_key AND items.status='done' THEN 'done' ELSE excluded.status END, "
                 "updated_at=excluded.updated_at",
-                (item_id, str(pdf_path), fhash, locator, header_ctx, col_role, text, src_masked,
+                (f"{pdf_path.name}#{locator}", str(pdf_path), fhash, locator, header_ctx, col_role, text, src_masked,
                  json.dumps(dnt_map, ensure_ascii=False), json.dumps(matched, ensure_ascii=False),
                  translatable, preserve_reason, ckey, "pending" if translatable else "preserved", ts),
             )
-            stats["extracted"] += 1
-            stats["translatable"] += translatable
+            stats["extracted"] += 1; stats["translatable"] += translatable
     conn.commit(); conn.close(); doc.close()
     return stats
 
 
 def _sample_bg_color(pymupdf, page, rect, text_hex: str) -> tuple[float, float, float]:
     clip = pymupdf.Rect(rect.x0 - 1.5, rect.y0 - 1.5, rect.x1 + 1.5, rect.y1 + 1.5) & page.rect
-    if clip.is_empty or clip.width < 1 or clip.height < 1:
-        return (1.0, 1.0, 1.0)
+    if clip.is_empty or clip.width < 1 or clip.height < 1: return (1.0, 1.0, 1.0)
     try:
         pix = page.get_pixmap(clip=clip, dpi=72, alpha=False)
         w, h, s = pix.width, pix.height, pix.samples
-        if w < 2 or h < 2:
-            return (1.0, 1.0, 1.0)
+        if w < 2 or h < 2: return (1.0, 1.0, 1.0)
         coords = [(x, y) for x in range(w) for y in (0, h - 1)] + [(x, y) for y in range(1, h - 1) for x in (0, w - 1)]
         r, g, b = Counter((s[(y * w + x) * 3], s[(y * w + x) * 3 + 1], s[(y * w + x) * 3 + 2]) for x, y in coords).most_common(1)[0][0]
         tr, tg, tb = int(text_hex[1:3], 16), int(text_hex[3:5], 16), int(text_hex[5:7], 16)
-        if abs(r - tr) + abs(g - tg) + abs(b - tb) < 90:
-            return (1.0, 1.0, 1.0) if (tr + tg + tb) < 380 else (0.12, 0.16, 0.22)
-        return (r / 255.0, g / 255.0, b / 255.0)
+        return ((1.0, 1.0, 1.0) if (tr + tg + tb) < 380 else (0.12, 0.16, 0.22)) if abs(r - tr) + abs(g - tg) + abs(b - tb) < 90 else (r / 255.0, g / 255.0, b / 255.0)
     except Exception:
         return (1.0, 1.0, 1.0)
 
@@ -243,75 +223,98 @@ def _same_rect(a, b) -> bool:
     return abs(a.x0 - b.x0) < 2.0 and abs(a.y0 - b.y0) < 2.0 and abs(a.x1 - b.x1) < 2.0 and abs(a.y1 - b.y1) < 2.0
 
 
+def _rect_hits_any(rect, others: list) -> bool:
+    return any(not (rect & ob).is_empty and (rect & ob).get_area() > 0.0 for ob in others)
+
+
+def _collect_char_rects(pymupdf, page) -> list[tuple]:
+    return [
+        (pymupdf.Rect(ln["bbox"]), pymupdf.Rect(ch["bbox"]))
+        for b in page.get_text("rawdict").get("blocks", []) if b.get("type") == 0
+        for ln in b.get("lines", []) for sp in ln.get("spans", [])
+        for ch in sp.get("chars", []) if ch.get("c", "").strip() and ch.get("bbox")
+    ]
+
+
 def _compute_safe_write_rect(pymupdf, page, orig_rect, all_blocks: list, draw_rects: list, obstacles: list):
+    other_blocks = [ob for ob in all_blocks if not _same_rect(ob, orig_rect)]
     enclosing = [dr for dr in draw_rects if dr.width < page.rect.width * 0.85 and dr.height < page.rect.height * 0.45 and dr.contains(orig_rect)]
     if enclosing:
         cell = min(enclosing, key=lambda d: d.get_area())
         inner = pymupdf.Rect(orig_rect.x0, orig_rect.y0, max(orig_rect.x1, cell.x1 - 2.5), max(orig_rect.y1, cell.y1 - 2.0))
-        return inner if not any((inner & ob).get_area() > 2.0 for ob in all_blocks + obstacles if not _same_rect(ob, orig_rect)) else orig_rect
+        return inner if not _rect_hits_any(inner, other_blocks + obstacles) else orig_rect
     if orig_rect.width < 70 or orig_rect.height < 11:
         return orig_rect
     max_x1 = min(page.rect.width - 42.0, orig_rect.x0 + orig_rect.width * 2.0)
-    for ob in all_blocks + draw_rects + obstacles:
-        if not _same_rect(ob, orig_rect) and ob.y1 > orig_rect.y0 - 2.0 and ob.y0 < orig_rect.y1 + 2.0 and ob.x0 >= orig_rect.x1 - 1.0:
+    for ob in other_blocks + draw_rects + obstacles:
+        if ob.y1 > orig_rect.y0 - 2.0 and ob.y0 < orig_rect.y1 + 2.0 and ob.x0 >= orig_rect.x1 - 1.0:
             max_x1 = min(max_x1, ob.x0 - 4.0)
-    return pymupdf.Rect(orig_rect.x0, orig_rect.y0, max_x1, orig_rect.y1) if max_x1 > orig_rect.x1 + 6.0 else orig_rect
+    cand = pymupdf.Rect(orig_rect.x0, orig_rect.y0, max_x1, orig_rect.y1) if max_x1 > orig_rect.x1 + 6.0 else orig_rect
+    return cand if not _rect_hits_any(cand, other_blocks + obstacles) else orig_rect
 
 
 def _write_overflow_html(out_path: Path, pdf_name: str, target_lang: str, records: list[dict]) -> None:
     trs = "".join(
-        f"<tr><td class='loc'>{html.escape(r['locator'])}</td><td>P.{r['page']}</td>"
-        f"<td>{html.escape(r['src_text'])}</td><td>{html.escape(r['tgt_text'])}</td>"
-        f"<td class='rsn'>{html.escape(r['reason'])}</td></tr>"
+        f"<tr><td class='loc'>{html.escape(r['locator'])}</td><td>P.{r['page']}</td><td>{html.escape(r['src_text'])}</td>"
+        f"<td>{html.escape(r['tgt_text'])}</td><td class='rsn'>{html.escape(r['reason'])}</td></tr>"
         for r in records
     ) or "<tr><td colspan='5'>全部已译文本块均通过试排安全闸门，无溢出保留项。</td></tr>"
-    doc_html = (
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(
         "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'/><title>PDF 溢出与保护区外置双语对照表</title>"
         "<style>body{font-family:-apple-system,'PingFang SC','Noto Sans CJK SC',Arial,sans-serif;margin:20px;color:#1e293b}"
         "table{width:100%;border-collapse:collapse;table-layout:fixed}th,td{border:1px solid #cbd5e1;padding:6px 8px;font-size:12px;word-wrap:break-word;vertical-align:top}"
         "th{background:#1e293b;color:#fff;text-align:left}tr:nth-child(even){background:#f8fafc}.loc{width:12%;font-family:monospace}.rsn{width:24%;color:#b45309}</style></head><body>"
         f"<h2>PDF 溢出与保护区外置双语对照表</h2><p>原文件：{html.escape(pdf_name)} | 目标语种：{html.escape(target_lang)} | 外置保留条数：{len(records)}</p>"
-        f"<table><thead><tr><th>位置</th><th>页码</th><th>原文（原件保持不动）</th><th>完整译文</th><th>安全拦截原因</th></tr></thead><tbody>{trs}</tbody></table></body></html>"
+        f"<table><thead><tr><th>位置</th><th>页码</th><th>原文（原件保持不动）</th><th>完整译文</th><th>安全拦截原因</th></tr></thead><tbody>{trs}</tbody></table></body></html>",
+        encoding="utf-8",
     )
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(doc_html, encoding="utf-8")
 
 
 def apply_pdf(pdf_path: Path, db_path: Path, out_path: Path, overflow_html: Path | None = None) -> dict:
     pymupdf = _require_pymupdf()
+    mf.assert_safe_output_path(pdf_path, out_path)
+    if overflow_html is not None: mf.assert_safe_output_path(pdf_path, overflow_html)
+    src_hash = pr.sha256_file(pdf_path)
     conn = mf.open_db(db_path)
     meta = mf.get_meta(conn)
-    if meta.get("source_sha256") and meta["source_sha256"] != pr.sha256_file(pdf_path):
-        conn.close()
-        raise RuntimeError("输入 PDF 指纹与建单时不一致，拒绝回填以防写错页！")
+    if meta.get("source_sha256") and meta["source_sha256"] != src_hash:
+        conn.close(); raise RuntimeError("输入 PDF 指纹与建单时不一致，拒绝回填以防写错页！")
     target_lang = meta.get("target_lang", "en")
+    qmarks = ",".join("?" for _ in mf.DELIVERABLE_STATUSES)
     rows = conn.execute(
-        "SELECT locator, header_context, src_text, tgt_text FROM items WHERE translatable=1 AND status IN ('done', 'needs_review') ORDER BY rowid"
+        f"SELECT locator, header_context, src_text, tgt_text FROM items WHERE file_hash=? AND translatable=1 AND status IN ({qmarks}) ORDER BY rowid",
+        (src_hash, *mf.DELIVERABLE_STATUSES),
     ).fetchall()
+    locked_rows = conn.execute("SELECT locator, header_context, src_text FROM items WHERE file_hash=? AND translatable=0 ORDER BY rowid", (src_hash,)).fetchall()
     conn.close()
 
     by_page: dict[int, list[dict]] = {}
     for r in rows:
-        if r["tgt_text"] is None:
+        if not r["tgt_text"]:
             continue
         ctx = json.loads(r["header_context"]) if r["header_context"].startswith("{") else {}
         p_no = int(ctx.get("page", 0)) or (int(m.group(1)) if (m := LOCATOR_RE.match(r["locator"])) else 0)
         if p_no > 0 and ctx.get("bbox"):
             by_page.setdefault(p_no, []).append({
-                "locator": r["locator"], "page": p_no, "bbox": ctx["bbox"],
-                "font_size": float(ctx.get("font_size", 10.0)), "color": ctx.get("color", "#000000"),
-                "bold": bool(ctx.get("bold", False)), "src_text": r["src_text"], "tgt_text": r["tgt_text"],
+                "locator": r["locator"], "page": p_no, "bbox": ctx["bbox"], "font_size": float(ctx.get("font_size", 10.0)),
+                "color": ctx.get("color", "#000000"), "bold": bool(ctx.get("bold", False)), "src_text": r["src_text"], "tgt_text": r["tgt_text"],
             })
+    locked_by_page: dict[int, set[str]] = {}
+    for lr in locked_rows:
+        ctx = json.loads(lr["header_context"]) if lr["header_context"].startswith("{") else {}
+        p_no = int(ctx.get("page", 0)) or (int(m.group(1)) if (m := LOCATOR_RE.match(lr["locator"])) else 0)
+        if p_no > 0 and (tok := re.sub(r"\s+", "", lr["src_text"] or "")):
+            locked_by_page.setdefault(p_no, set()).add(tok)
 
     doc = pymupdf.open(str(pdf_path))
-    orig_pages, orig_toc_cnt = len(doc), len(doc.get_toc())
+    orig_pages, orig_toc_cnt, size_before = len(doc), len(doc.get_toc()), pdf_path.stat().st_size
     orig_links_cnt = sum(len(doc[i].get_links()) for i in range(orig_pages))
-    size_before = pdf_path.stat().st_size
-    trial_doc = pymupdf.open()
-    overflow_records: list[dict] = []
-    applied_cnt = overflow_cnt = protected_cnt = 0
-    rtl_css = "direction:rtl;text-align:right;" if target_lang.lower().startswith(RTL_LANGS) else ""
+    locked_before = {(p_no, tok): re.sub(r"\s+", "", doc[p_no - 1].get_text("text")).count(tok)
+                     for p_no, toks in locked_by_page.items() if p_no <= orig_pages for tok in toks}
 
+    trial_doc, overflow_records = pymupdf.open(), []
+    applied_cnt = overflow_cnt = protected_cnt = 0
     for p_no in sorted(by_page):
         if p_no > orig_pages:
             continue
@@ -321,30 +324,31 @@ def apply_pdf(pdf_path: Path, db_path: Path, out_path: Path, overflow_html: Path
         img_rects = [pymupdf.Rect(im["bbox"]) for im in page.get_image_info(xrefs=False) if im.get("bbox") and pymupdf.Rect(im["bbox"]).get_area() < page_area * 0.85]
         draw_rects = [pymupdf.Rect(d["rect"]) for d in page.get_drawings() if d.get("rect")]
         all_trects = [pymupdf.Rect(b["bbox"]) for b in _split_visual_blocks(page.get_text("dict").get("blocks", []))]
-        accepted: list[tuple] = []
+        char_entries, accepted, used_wrects = _collect_char_rects(pymupdf, page), [], []
         for item in by_page[p_no]:
             orig_rect = pymupdf.Rect(item["bbox"])
             if any((orig_rect & lr).get_area() > 2.0 for lr in link_rects):
-                protected_cnt += 1
-                overflow_records.append({**item, "reason": "link_protected: 文本框与页面链接重叠，已保留原文防误删链接"})
-                continue
+                protected_cnt += 1; overflow_records.append({**item, "reason": "link_protected: 文本框与页面链接重叠，已保留原文"}); continue
             if any((orig_rect & ir).get_area() / max(orig_rect.get_area(), 1.0) > 0.25 for ir in img_rects):
-                protected_cnt += 1
-                overflow_records.append({**item, "reason": "image_protected: 文本框压在插图上，已保留原文避免遮挡图像"})
-                continue
-            write_rect = _compute_safe_write_rect(pymupdf, page, orig_rect, all_trects, draw_rects, link_rects + img_rects)
+                protected_cnt += 1; overflow_records.append({**item, "reason": "image_protected: 文本框压在插图上，已保留原文"}); continue
+            other_trects = [tr for tr in all_trects if not _same_rect(tr, orig_rect)]
+            outside_chars = [cr for lrect, cr in char_entries if not orig_rect.contains(lrect) and (orig_rect & lrect).get_area() / max(lrect.get_area(), 1.0) < 0.85]
+            if _rect_hits_any(orig_rect, other_trects) or _rect_hits_any(orig_rect, outside_chars):
+                protected_cnt += 1; overflow_records.append({**item, "reason": "text_overlap_protected: 擦除框与邻近文字块或字符相交，已保留原文防误删邻行"}); continue
+            write_rect = _compute_safe_write_rect(pymupdf, page, orig_rect, all_trects, draw_rects, link_rects + img_rects + used_wrects)
+            if _rect_hits_any(write_rect, other_trects + used_wrects):
+                protected_cnt += 1; overflow_records.append({**item, "reason": "text_overlap_protected: 写回框与邻近文字块冲突，已保留原文"}); continue
             fw = "font-weight:bold;" if item["bold"] else ""
-            body = html.escape(item["tgt_text"]).replace("\n", "<br/>")
-            block_html = f"<div style='font-size:{item['font_size']:.1f}pt;line-height:1.15;color:{item['color']};font-family:sans-serif;margin:0;padding:0;{fw}{rtl_css}'>{body}</div>"
+            block_html = f"<div style='font-size:{item['font_size']:.1f}pt;line-height:1.15;color:{item['color']};font-family:sans-serif;margin:0;padding:0;{fw}'>{html.escape(item['tgt_text']).replace(chr(10), '<br/>')}</div>"
             trial_doc.new_page(width=page.rect.width, height=page.rect.height)
             spare_h, scale = trial_doc[-1].insert_htmlbox(write_rect, block_html, scale_low=0.0)
             trial_doc.delete_page(-1)
             eff_pt = item["font_size"] * scale
             if spare_h >= 0 and scale >= MIN_FONT_SCALE and eff_pt >= MIN_READABLE_PT:
                 accepted.append((orig_rect, write_rect, block_html, _sample_bg_color(pymupdf, page, orig_rect, item["color"])))
+                used_wrects.append(write_rect)
             else:
-                overflow_cnt += 1
-                overflow_records.append({**item, "reason": f"trial_layout_rejected(spare={spare_h:.2f}, scale={scale:.2f}, eff_pt={eff_pt:.1f})"})
+                overflow_cnt += 1; overflow_records.append({**item, "reason": f"trial_layout_rejected(spare={spare_h:.2f}, scale={scale:.2f}, eff_pt={eff_pt:.1f})"})
         if accepted:
             for orig_rect, _wr, _bh, bg_fill in accepted:
                 page.add_redact_annot(orig_rect, fill=bg_fill)
@@ -352,29 +356,36 @@ def apply_pdf(pdf_path: Path, db_path: Path, out_path: Path, overflow_html: Path
             for _or, write_rect, block_html, _bg in accepted:
                 page.insert_htmlbox(write_rect, block_html, scale_low=0.0); applied_cnt += 1
 
-    trial_doc.close()
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    doc.subset_fonts(); doc.save(str(out_path), garbage=3, deflate=True); doc.close()
-    chk = pymupdf.open(str(out_path))
-    after_pages, after_toc_cnt = len(chk), len(chk.get_toc())
-    after_links_cnt = sum(len(chk[i].get_links()) for i in range(after_pages))
-    chk.close()
-    for ok, msg in (
-        (after_pages == orig_pages, f"PDF 页数校验失败：原 {orig_pages}，后 {after_pages}"),
-        (orig_links_cnt == 0 or after_links_cnt >= orig_links_cnt, f"PDF 内部链接校验失败：原 {orig_links_cnt}，后 {after_links_cnt}"),
-        (orig_toc_cnt == 0 or after_toc_cnt >= orig_toc_cnt, f"PDF 目录书签校验失败：原 {orig_toc_cnt}，后 {after_toc_cnt}"),
-    ):
-        if not ok:
-            raise RuntimeError(msg)
+    trial_doc.close(); out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_pdf = out_path.parent / f".{out_path.name}.tmp.{os.getpid()}.pdf"
+    try:
+        doc.subset_fonts(); doc.save(str(tmp_pdf), garbage=3, deflate=True); doc.close()
+        chk = pymupdf.open(str(tmp_pdf))
+        after_pages, after_toc_cnt = len(chk), len(chk.get_toc())
+        after_links_cnt = sum(len(chk[i].get_links()) for i in range(after_pages))
+        missing_locked = [f"P.{p_no}:{tok}" for (p_no, tok), bc in locked_before.items() if bc > 0 and re.sub(r"\s+", "", chk[p_no - 1].get_text("text")).count(tok) < bc]
+        chk.close()
+        for ok, msg in (
+            (after_pages == orig_pages, f"PDF 页数校验失败：原 {orig_pages}，后 {after_pages}"),
+            (orig_links_cnt == 0 or after_links_cnt >= orig_links_cnt, f"PDF 内部链接校验失败：原 {orig_links_cnt}，后 {after_links_cnt}"),
+            (orig_toc_cnt == 0 or after_toc_cnt >= orig_toc_cnt, f"PDF 目录书签校验失败：原 {orig_toc_cnt}，后 {after_toc_cnt}"),
+            (not missing_locked, f"PDF 锁定数字/件号存活校验失败（P1-07）：丢失 {missing_locked[:10]}"),
+        ):
+            if not ok: raise RuntimeError(msg)
+        os.replace(tmp_pdf, out_path)
+    except Exception:
+        tmp_pdf.unlink(missing_ok=True); raise
+
     overflow_out = overflow_html or (out_path.with_suffix(".overflow.html") if overflow_records else None)
     if overflow_out is not None:
+        mf.assert_safe_output_path(pdf_path, overflow_out)
         _write_overflow_html(overflow_out, pdf_path.name, target_lang, overflow_records)
     return {
         "out": str(out_path), "pages_total": after_pages, "blocks_applied": applied_cnt,
         "blocks_preserved_overflow": overflow_cnt, "blocks_preserved_protected": protected_cnt,
-        "links_before": orig_links_cnt, "links_after": after_links_cnt, "toc_before": orig_toc_cnt, "toc_after": after_toc_cnt,
-        "size_before_bytes": size_before, "size_after_bytes": out_path.stat().st_size,
-        "overflow_html": str(overflow_out) if overflow_out else "", "overflow_count": len(overflow_records),
+        "locked_verified": len(locked_before), "links_before": orig_links_cnt, "links_after": after_links_cnt,
+        "toc_before": orig_toc_cnt, "toc_after": after_toc_cnt, "size_before_bytes": size_before,
+        "size_after_bytes": out_path.stat().st_size, "overflow_html": str(overflow_out) if overflow_out else "", "overflow_count": len(overflow_records),
     }
 
 
@@ -401,10 +412,8 @@ def run_babeldoc(
 ) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     args = [str(pdf_path), "--lang-in", lang_in, "--lang-out", lang_out, "--output", str(out_dir)]
-    if service:
-        args.append(f"--{service.lstrip('-').lower()}")
-    if pages and pages.lower() != "all":
-        args.extend(["--pages", pages])
+    if service: args.append(f"--{service.lstrip('-').lower()}")
+    if pages and pages.lower() != "all": args.extend(["--pages", pages])
     glossary_csv = ""
     if pack_paths or extra_terms:
         csv_path = out_dir / "babeldoc_glossary.csv"
@@ -431,10 +440,8 @@ def main() -> int:
         ("parse-docling", [("pdf", {}), ("--out-dir", {"required": True}), ("--to", {"default": "md,json"})]),
     ):
         sp = sub.add_parser(name)
-        for flag, kw in opts:
-            sp.add_argument(flag, **kw)
-    a = ap.parse_args()
-    pks = lambda s: [Path(p) for p in s.split(",") if p.strip()]
+        for flag, kw in opts: sp.add_argument(flag, **kw)
+    a, pks = ap.parse_args(), (lambda s: [Path(p) for p in s.split(",") if p.strip()])
     dispatch = {
         "extract": lambda: extract_pdf(Path(a.pdf), Path(a.db), pks(a.packs), a.pages, a.target_lang, json.loads(a.extra_terms)),
         "apply": lambda: apply_pdf(Path(a.pdf), Path(a.db), Path(a.out), Path(a.overflow_html) if a.overflow_html else None),

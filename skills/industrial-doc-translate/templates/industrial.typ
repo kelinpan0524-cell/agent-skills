@@ -43,37 +43,45 @@
   ],
 )
 
+// 5 官方支持语种 (zh / en / de / es / ru) 全 LTR 比例字体栈 + 工程符号支持
 #set text(
-  font: ("Arial", "Arial Unicode MS", "Hiragino Sans GB", "Heiti SC", "PingFang SC", "Noto Sans CJK SC", "Geeza Pro", "Noto Sans Arabic"),
+  font: ("Arial", "Arial Unicode MS", "DejaVu Sans", "Hiragino Sans GB", "Heiti SC", "PingFang SC", "Noto Sans CJK SC"),
   size: 9pt,
   fill: rgb("#0f172a"),
+  hyphenate: true,
 )
 #set par(leading: 0.65em)
 
 #let render_text(it) = {
-  if it.at("is_rtl", default: false) {
-    let runs = it.at("tgt_runs", default: none)
-    if runs != none {
-      align(right, text(dir: rtl)[#for r in runs {
-        if r.at("ltr", default: false) {
-          if r.text.len() <= 36 { box(text(dir: ltr)[#r.text]) } else { [\u{2066}#r.text\u{2069}] }
-        } else { [#r.text] }
-      }])
-    } else {
-      align(right, text(dir: rtl)[#it.tgt_text])
-    }
+  if it.at("cov_kind", default: "") == "failed" {
+    text(fill: rgb("#991b1b"), weight: "bold")[#it.tgt_text]
   } else {
     [#it.tgt_text]
   }
 }
 
 #let badge(st) = {
-  let bg = if st == "done" { rgb("#dcfce7") } else if st == "preserved" { rgb("#e2e8f0") } else { rgb("#fef3c7") }
-  let fg = if st == "done" { rgb("#166534") } else if st == "preserved" { rgb("#334155") } else { rgb("#92400e") }
+  let bg = if st == "done" {
+    rgb("#dcfce7")
+  } else if st == "preserved" {
+    rgb("#e2e8f0")
+  } else if st == "failed" {
+    rgb("#fee2e2")
+  } else {
+    rgb("#fef3c7")
+  }
+  let fg = if st == "done" {
+    rgb("#166534")
+  } else if st == "preserved" {
+    rgb("#334155")
+  } else if st == "failed" {
+    rgb("#991b1b")
+  } else {
+    rgb("#92400e")
+  }
   box(fill: bg, inset: (x: 4pt, y: 2pt), radius: 2pt, text(size: 7pt, weight: "bold", fill: fg)[#st])
 }
 
-// Header block
 #block(
   width: 100%,
   fill: surface,
@@ -119,12 +127,12 @@
         text(size: 7.2pt, fill: muted)[#it.locator],
         [#it.src_text],
         render_text(it),
-        [#badge(it.status)#if it.at("note", default: "") != "" [\ #text(size: 6.6pt, fill: rgb("#92400e"))[#it.note.replace("_", "_\u{200b}")]]],
+        [#badge(it.status)#if it.at("note", default: "") != "" [\ #text(size: 6.6pt, fill: if it.status == "failed" { rgb("#991b1b") } else { rgb("#92400e") })[#it.note.replace("_", "_\u{200b}")]]],
       )).flatten(),
     )
   ] else if layout_name == "stacked" [
     #table(
-      columns: (24pt, 90pt, 1fr, 58pt),
+      columns: (24pt, 86pt, 1fr, 72pt),
       inset: 5pt,
       stroke: 0.5pt + line_col,
       fill: (_, y) => if y == 0 { hdr_bg } else if calc.odd(y) { white } else { surface },
@@ -147,7 +155,7 @@
           #v(2pt)
           #render_text(it)
         ],
-        [#badge(it.status)],
+        [#badge(it.status)#if it.at("note", default: "") != "" [\ #text(size: 6.6pt, fill: if it.status == "failed" { rgb("#991b1b") } else { rgb("#92400e") })[#it.note.replace("_", "_\u{200b}")]]],
       )).flatten(),
     )
   ] else [
@@ -155,8 +163,8 @@
       #block(
         width: 100%,
         breakable: false,
-        fill: if it.status == "preserved" { surface } else { white },
-        stroke: (left: 2.5pt + if it.status == "preserved" { rgb("#64748b") } else { accent }, rest: 0.5pt + line_col),
+        fill: if it.status == "failed" { rgb("#fef2f2") } else if it.status == "preserved" { surface } else { white },
+        stroke: (left: 2.5pt + if it.status == "failed" { rgb("#dc2626") } else if it.status == "preserved" { rgb("#64748b") } else { accent }, rest: 0.5pt + line_col),
         inset: (x: 8pt, y: 6pt),
         below: 5pt,
       )[

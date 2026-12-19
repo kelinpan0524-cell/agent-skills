@@ -3,9 +3,9 @@
 可选高速并发 OpenAI 兼容翻译执行器 + 确定性离线 Mock 执行器（零硬编码密钥，支持纯标准库运行）。
 特性：
   1. 严格围绕 SQLite manifest.py 运转（主线程单写入 next-batch / commit，工作线程仅并发翻译）；
-  2. 强制 JSON 输出 + 遵守 HTTP 429 Retry-After 全局退避降速；
-  3. 经 manifest.py commit 自动跑语义 QA，对 QA 阻断失败项附精确 blocker 定向重试（最多 2 轮）；
-  4. 内置 --mock-translator 离线确定性翻译（支持断点续传压测与 QA 失败重试验证）。
+  2. 强制 JSON 输出 + 严格核对 item_id 集合（拒收缺项/重复/空串/非字符串，严禁原文冒充译文，P1-12）；
+  3. 全局 429 Retry-After 退避（睡醒后循环复查最新截止时间）+ 退出前复核队列彻底清零（P1-13）；
+  4. 经 manifest.py commit 自动跑语义 QA，对 QA 阻断失败项附精确 blocker 定向重试（最多 2 轮）。
 """
 from __future__ import annotations
 
@@ -43,10 +43,11 @@ PUNCT_MAP = str.maketrans({"，": ", ", "。": ". ", "：": ": ", "；": "; ", "
 SYSTEM_PROMPT = (
     "You are an industrial manufacturing technical translator. Translate `units` into `target_lang`.\n"
     "1. Preserve every `<x id=\"...\"/>` and `<r id=\"...\">...</r>` verbatim with identical nesting.\n"
-    "2. Keep all numbers, tolerances, comparators (>=, <=, ±, Ø), and units in exact source order.\n"
+    "2. Keep all numbers, signs (+/-), tolerances, comparators (>=, <=, <, >, ±, Ø), and units in exact source order.\n"
     "3. Obey `matched_terms` strictly; never use `forbidden` terms; never narrow standards (e.g. ISO 9227 -> NSS).\n"
     "4. If `qa_blockers_to_fix` is present, fix EVERY listed blocker.\n"
-    "5. Return ONLY valid JSON: {\"units\": [{\"item_id\": \"...\", \"tgt_masked\": \"...\"}]}."
+    "5. Return ONLY valid JSON with EVERY requested item_id once and non-empty string `tgt_masked`: "
+    "{\"units\": [{\"item_id\": \"...\", \"tgt_masked\": \"...\"}]}."
 )
 
 
@@ -55,9 +56,12 @@ class RateLimiter:
         self._lock, self._not_before = threading.Lock(), 0.0
 
     def wait(self) -> None:
-        with self._lock:
-            delay = self._not_before - time.monotonic()
-        if delay > 0:
+        """睡醒后循环复查全局截止时间，防止被其他线程延长退避时提前抢跑。"""
+        while True:
+            with self._lock:
+                delay = self._not_before - time.monotonic()
+            if delay <= 0:
+                return
             time.sleep(delay)
 
     def penalize(self, seconds: float) -> None:
@@ -93,10 +97,42 @@ def _http_post_json(endpoint: str, headers: dict[str, str], body: dict, timeout:
         return he.code, he.read().decode("utf-8", errors="ignore"), (he.headers.get("Retry-After") if he.headers else None)
 
 
+def _validate_api_units(raw_units: object, expected_ids: set[str]) -> tuple[dict[str, str], dict[str, str]]:
+    """P1-12 严格核对返回 item_id 集合：拒收缺项、重复项、空字符串与非字符串，绝不用原文冒充译文。"""
+    if not isinstance(raw_units, list):
+        return {}, {iid: "invalid_api_units_not_list" for iid in expected_ids}
+    seen: set[str] = set()
+    dups: set[str] = set()
+    valid: dict[str, str] = {}
+    bad: dict[str, str] = {}
+    for entry in raw_units:
+        if not isinstance(entry, dict):
+            continue
+        iid = entry.get("item_id")
+        if not isinstance(iid, str) or iid not in expected_ids:
+            continue
+        if iid in seen:
+            dups.add(iid)
+            valid.pop(iid, None)
+            bad[iid] = "duplicate_item_id_in_api_response"
+            continue
+        seen.add(iid)
+        tgt = entry.get("tgt_masked")
+        if not isinstance(tgt, str) or not tgt.strip():
+            bad[iid] = "empty_or_non_string_translation"
+        else:
+            valid[iid] = tgt
+    for iid in expected_ids:
+        if iid not in valid and iid not in bad:
+            bad[iid] = "missing_item_id_in_api_response"
+    return valid, bad
+
+
 def _call_openai_compat(
     units: list[dict], target_lang: str, base_url: str, model: str, api_key: str, timeout: float, limiter: RateLimiter,
-) -> dict[str, str]:
+) -> tuple[dict[str, str], dict[str, str]]:
     endpoint = f"{base_url.rstrip('/')}/chat/completions"
+    expected_ids = {u["item_id"] for u in units}
     body = {
         "model": model, "temperature": 0.1, "response_format": {"type": "json_object"},
         "messages": [
@@ -125,13 +161,19 @@ def _call_openai_compat(
             continue
         if code != 200:
             raise RuntimeError(f"OpenAI 兼容接口错误 HTTP {code}: {text[:300]}")
-        raw = json.loads(text)["choices"][0]["message"]["content"].strip()
-        if raw.startswith("```"):
-            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE | re.DOTALL).strip()
-        out_map = {str(u["item_id"]): str(u["tgt_masked"]) for u in json.loads(raw).get("units", []) if "item_id" in u and "tgt_masked" in u}
-        if out_map:
-            return out_map
-        last_err = "empty_units_in_json_response"
+        try:
+            raw = json.loads(text)["choices"][0]["message"]["content"].strip()
+            if raw.startswith("```"):
+                raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE | re.DOTALL).strip()
+            obj = json.loads(raw)
+        except Exception as exc:
+            last_err = f"invalid_json_response: {exc}"
+            time.sleep(1.0)
+            continue
+        valid, bad = _validate_api_units(obj.get("units"), expected_ids)
+        if valid or attempt >= 2:
+            return valid, bad
+        last_err = f"all_units_invalid: {list(bad.values())[:3]}"
         time.sleep(1.0)
     raise RuntimeError(f"并发翻译多次退避仍失败：{last_err}")
 
@@ -167,7 +209,7 @@ def _mock_translate_text(src_masked: str, matched_terms: list[dict], target_lang
     return "".join(out_parts).strip()
 
 
-def _mock_translate_batch(units: list[dict], target_lang: str, fail_once_ids: set[str]) -> dict[str, str]:
+def _mock_translate_batch(units: list[dict], target_lang: str, fail_once_ids: set[str]) -> tuple[dict[str, str], dict[str, str]]:
     out: dict[str, str] = {}
     for u in units:
         iid = u["item_id"]
@@ -183,19 +225,34 @@ def _mock_translate_batch(units: list[dict], target_lang: str, fail_once_ids: se
                 out[iid] = f"{clean} 99999 mm"
         else:
             out[iid] = clean
-    return out
+    return out, {}
+
+
+def _queue_counts(db_path: Path) -> tuple[int, int]:
+    conn = mf.open_db(db_path)
+    src_hash = mf.get_meta(conn).get("source_sha256", "").strip()
+    where_src = "file_hash=? AND " if src_hash else ""
+    params = (src_hash,) if src_hash else ()
+    pend = int(conn.execute(f"SELECT COUNT(*) FROM items WHERE {where_src}translatable=1 AND status IN ('pending', 'retry')", params).fetchone()[0])
+    running = int(conn.execute(f"SELECT COUNT(*) FROM items WHERE {where_src}translatable=1 AND status='running'", params).fetchone()[0])
+    conn.close()
+    return pend, running
 
 
 def _queue_failed_for_retry(db_path: Path, max_retries: int) -> dict[str, list[str]]:
     conn = mf.open_db(db_path)
-    rows = conn.execute("SELECT item_id, attempt_no, qa_json FROM items WHERE translatable=1 AND status='failed'").fetchall()
+    src_hash = mf.get_meta(conn).get("source_sha256", "").strip()
+    where_src = "file_hash=? AND " if src_hash else ""
+    rows = conn.execute(
+        f"SELECT item_id, attempt_no, qa_json FROM items WHERE {where_src}translatable=1 AND status='failed'",
+        (src_hash,) if src_hash else (),
+    ).fetchall()
     feedback, ts = {}, mf.now_iso()
     for r in rows:
         if int(r["attempt_no"]) <= max_retries:
             feedback[r["item_id"]] = json.loads(r["qa_json"] or "{}").get("blockers") or ["previous_qa_failed"]
             conn.execute("UPDATE items SET status='retry', updated_at=? WHERE item_id=? AND status='failed'", (ts, r["item_id"]))
-    conn.commit()
-    conn.close()
+    conn.commit(); conn.close()
     return feedback
 
 
@@ -210,27 +267,33 @@ def run_translation(
     resolved_model = (model or os.environ.get("OPENAI_MODEL", "") or "gpt-4o-mini").strip()
     if not mock_translator and not api_key:
         raise RuntimeError("未检测到环境变量 OPENAI_API_KEY；请设置环境变量，或使用 --mock-translator 离线模拟。")
-    conn = mf.open_db(db_path)
-    recovered = conn.execute("UPDATE items SET status='retry', updated_at=? WHERE translatable=1 AND status='running'", (mf.now_iso(),)).rowcount if recover_running else 0
+
+    recovered = mf.recover_running(db_path)["recovered_running"] if recover_running else 0
     fail_ids: set[str] = set(mock_fail_once_ids or set())
     if mock_translator and mock_inject_qa_fail > 0:
+        conn = mf.open_db(db_path)
         fail_ids.update(r["item_id"] for r in conn.execute(
             "SELECT item_id FROM items WHERE translatable=1 AND status IN ('pending', 'retry') ORDER BY rowid LIMIT ?", (mock_inject_qa_fail,)
         ).fetchall())
-    conn.commit()
-    conn.close()
+        conn.close()
 
     limiter = RateLimiter()
     batches_done = total_dispatched = total_committed = qa_retry_rounds = qa_retried_items = qa_fixed_on_retry = 0
     retried_ever: set[str] = set()
     blocker_cache: dict[str, list[str]] = {}
 
-    def _run_batch(batch_payload: dict) -> list[dict]:
+    def _run_batch(batch_payload: dict) -> tuple[list[dict], dict[str, str]]:
         units, tlang = batch_payload["units"], batch_payload["target_lang"]
-        res_map = _mock_translate_batch(units, tlang, fail_ids) if mock_translator else _call_openai_compat(
-            units, tlang, resolved_base, resolved_model, api_key, timeout, limiter
-        )
-        return [{"item_id": u["item_id"], "attempt_no": u["attempt_no"], "tgt_masked": res_map.get(u["item_id"], u["src_masked"])} for u in units]
+        if mock_translator:
+            valid_map, bad_map = _mock_translate_batch(units, tlang, fail_ids)
+        else:
+            valid_map, bad_map = _call_openai_compat(units, tlang, resolved_base, resolved_model, api_key, timeout, limiter)
+        # P1-12: 严禁拿原文冒充缺项/空译文！异常项提交空串由 manifest.commit_batch 判 failed 并仅对异常项定向重试
+        commit_units = [
+            {"item_id": u["item_id"], "attempt_no": u["attempt_no"], "tgt_masked": valid_map.get(u["item_id"], "")}
+            for u in units
+        ]
+        return commit_units, bad_map
 
     with tempfile.TemporaryDirectory(prefix="tx_api_") as td:
         td_path = Path(td)
@@ -240,10 +303,7 @@ def run_translation(
             for _ in range(max(1, wave_limit)):
                 b = mf.next_batch(db_path, batch_size, None)
                 if not b["units"]:
-                    conn = mf.open_db(db_path)
-                    left = int(conn.execute("SELECT COUNT(*) FROM items WHERE translatable=1 AND status IN ('pending', 'retry')").fetchone()[0])
-                    conn.close()
-                    if left > 0:
+                    if b.get("remaining_pending", 0) > 0:
                         continue
                     break
                 retry_ids = [u["item_id"] for u in b["units"] if int(u["attempt_no"]) > 1]
@@ -257,7 +317,15 @@ def run_translation(
                     if (blks := blocker_cache.get(u["item_id"]) or existing_b.get(u["item_id"])):
                         u["qa_blockers_to_fix"] = blks
                 wave_batches.append(b)
+
             if not wave_batches:
+                # P1-13: 退出前重新查 DB 确认 pending/retry/running 均已清零，再检查 QA 重试队列
+                pend_left, run_left = _queue_counts(db_path)
+                if pend_left > 0:
+                    continue
+                if run_left > 0:
+                    mf.recover_running(db_path)
+                    continue
                 fb = _queue_failed_for_retry(db_path, max_retries)
                 if not fb:
                     break
@@ -266,9 +334,12 @@ def run_translation(
                 retried_ever.update(fb)
                 blocker_cache.update(fb)
                 continue
+
             with ThreadPoolExecutor(max_workers=min(concurrency, len(wave_batches))) as pool:
                 for fut in as_completed([pool.submit(_run_batch, b) for b in wave_batches]):
-                    out_units = fut.result()
+                    out_units, bad_map = fut.result()
+                    for iid, reason in bad_map.items():
+                        blocker_cache[iid] = [f"api_response_invalid: {reason}"]
                     batches_done += 1
                     total_dispatched += len(out_units)
                     out_file = td_path / f"commit_{batches_done}.json"
@@ -277,11 +348,13 @@ def run_translation(
 
     if retried_ever:
         conn = mf.open_db(db_path)
+        qmarks = ",".join("?" for _ in mf.DELIVERABLE_STATUSES)
         qa_fixed_on_retry = int(conn.execute(
-            f"SELECT COUNT(*) FROM items WHERE item_id IN ({','.join('?' for _ in retried_ever)}) AND status IN ('done', 'needs_review')",
-            list(retried_ever),
+            f"SELECT COUNT(*) FROM items WHERE item_id IN ({','.join('?' for _ in retried_ever)}) AND status IN ({qmarks})",
+            [*retried_ever, *mf.DELIVERABLE_STATUSES],
         ).fetchone()[0])
         conn.close()
+
     funnel = mf.status_funnel(db_path)["funnel"]
     return {
         "mode": "mock" if mock_translator else "openai_compat", "recovered_running": recovered,

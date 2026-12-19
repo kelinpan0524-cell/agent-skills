@@ -49,6 +49,23 @@ def find_chrome() -> str | None:
             hit = shutil.which(cand)
             if hit:
                 return hit
+    for env_var in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        base = os.environ.get(env_var)
+        if not base:
+            continue
+        for rel in (
+            "Google/Chrome/Application/chrome.exe",
+            "Chromium/Application/chrome.exe",
+            "Microsoft/Edge/Application/msedge.exe",
+        ):
+            cand_p = Path(base) / rel
+            if cand_p.exists():
+                return str(cand_p)
+    for win_root in (Path("C:/Program Files"), Path("C:/Program Files (x86)")):
+        for rel in ("Google/Chrome/Application/chrome.exe", "Chromium/Application/chrome.exe"):
+            cand_p = win_root / rel
+            if cand_p.exists():
+                return str(cand_p)
     return None
 
 
@@ -72,8 +89,6 @@ def check_pillow_raqm() -> bool | None:
 
 def probe_env() -> dict:
     libs = {name: bool(importlib.util.find_spec(name)) for name in PYTHON_LIBS}
-    if not libs["pymupdf"] and importlib.util.find_spec("fitz"):
-        libs["pymupdf"] = True
     clis = {name: shutil.which(name) for name in CLI_TOOLS}
     chrome = find_chrome()
     unlocked = {

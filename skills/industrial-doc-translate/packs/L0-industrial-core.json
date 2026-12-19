@@ -1,9 +1,9 @@
 {
   "schema_version": "1.0",
   "pack_id": "L0-industrial-core",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "layer": "L0_core",
-  "description": "通用工业基础保护规则：标准号、材料牌号、件号、GD&T 符号、直径符号等价与技术标准防篡改规则。",
+  "description": "通用工业基础保护规则：标准号、材料牌号、件号、GD&T 符号、直径符号等价与技术标准防篡改规则（显式 ASCII 边界兼容中文紧邻）。",
   "symbol_equivalents": {
     "diameter": ["Ø", "∅", "Φ", "φ", "ø"],
     "plus_minus": ["±", "+/-"],
@@ -14,40 +14,41 @@
     {
       "id": "STD_CODE",
       "label": "标准编号",
-      "pattern": "\\b(?:ISO|IATF|DIN|EN|GB/T|GB|QC/T|JB/T|ASTM|SAE|JIS|VDA|ASME|ISPM)\\s*[0-9]{2,6}(?:[-.:][0-9A-Za-z]+)*\\b"
+      "pattern": "(?<![A-Za-z0-9])(?:ISO|IATF|DIN|EN|GB/T|GB|QC/T|JB/T|ASTM|SAE|JIS|VDA|ASME|ISPM)\\s*[0-9]{2,6}(?:[-.:][0-9A-Za-z]+)*(?![A-Za-z0-9])"
     },
     {
       "id": "MATERIAL_GRADE",
       "label": "材料牌号",
-      "pattern": "\\b(?:Q235[A-D]?|Q345[A-E]?|Q355[A-E]?|20CrMnTi|40Cr|42CrMo|45#|ADC12|A356(?:-T6)?|6061(?:-T6)?|6082(?:-T6)?|SUS304|SUS316L?|SPCC|SPHC|S45C|EPDM|NBR|HNBR|CR|SBR|NR|FKM|PA66(?:\\+GF[0-9]+)?)\\b"
+      "pattern": "(?<![A-Za-z0-9])(?:Q235[A-D]?|Q345[A-E]?|Q355[A-E]?|20CrMnTi|40Cr|42CrMo|45#|ADC12|A356(?:-T6)?|6061(?:-T6)?|6082(?:-T6)?|SUS304|SUS316L?|SPCC|SPHC|S45C|EPDM|NBR|HNBR|CR|SBR|NR|FKM|PA66(?:\\+GF[0-9]+)?)(?![A-Za-z0-9])"
     },
     {
       "id": "THREAD_SPEC",
       "label": "螺纹与强度规格",
-      "pattern": "\\bM[0-9]{1,2}(?:\\.[0-9]+)?\\s*[×xX*]\\s*[0-9]+(?:\\.[0-9]+)?(?:-[0-9][A-Za-z])?\\b"
+      "pattern": "(?<![A-Za-z0-9])M[0-9]{1,2}(?:\\.[0-9]+)?\\s*[×xX*]\\s*[0-9]+(?:\\.[0-9]+)?(?:-[0-9][A-Za-z])?(?![A-Za-z0-9])"
     },
     {
       "id": "PART_CODE",
       "label": "虚拟或通用件号编码",
-      "pattern": "\\b(?:[A-Z]{2,5}-[A-Z0-9]{2,6}(?:-[A-Z0-9]{1,6})?|[0-9]{5}-[0-9A-Z]{5}|[0-9][A-Z][0-9]\\s?[0-9]{3}\\s?[0-9]{3}\\s?[A-Z])\\b"
+      "pattern": "(?<![A-Za-z0-9])(?:[A-Z]{2,5}-[A-Z0-9]{2,6}(?:-[A-Z0-9]{1,6})?|[0-9]{5}-[0-9A-Z]{5}|[0-9][A-Z][0-9]\\s?[0-9]{3}\\s?[0-9]{3}\\s?[A-Z])(?![A-Za-z0-9])"
     },
     {
       "id": "GDT_CALLOUT",
       "label": "形位公差与表面粗糙度",
-      "pattern": "(?:[⌖⊥∥◎○⌒⌭⌮⌯⌰]\\s*[Ø∅Φφ]?[0-9]+(?:\\.[0-9]+)?(?:\\s*[ⓂⓁ])?(?:\\s+[A-Z]){0,3}|\\b(?:Ra|Rz|HRC|HBW|HV)\\s*[0-9]+(?:\\.[0-9]+)?(?:[~\\-][0-9]+(?:\\.[0-9]+)?)?\\b)"
+      "pattern": "(?:[⌖⊥∥◎○⌒⌭⌮⌯⌰]\\s*[Ø∅Φφ]?[0-9]+(?:\\.[0-9]+)?(?:\\s*[ⓂⓁ])?(?:\\s+[A-Z]){0,3}|(?<![A-Za-z0-9])(?:Ra|Rz|HRC|HBW|HV)\\s*[0-9]+(?:\\.[0-9]+)?(?:[~\\-][0-9]+(?:\\.[0-9]+)?)?(?![A-Za-z0-9]))"
     },
     {
       "id": "INCOTERM",
       "label": "贸易术语",
-      "pattern": "\\b(?:EXW|FCA|FAS|FOB|CFR|CIF|CPT|CIP|DAP|DPU|DDP)\\b"
+      "pattern": "(?<![A-Za-z0-9])(?:EXW|FCA|FAS|FOB|CFR|CIF|CPT|CIP|DAP|DPU|DDP)(?![A-Za-z0-9])"
     }
   ],
   "narrowing_guards": [
     {
       "id": "ISO_9227_NO_UNSPECIFIED_METHOD",
       "source_must_contain": "ISO 9227",
+      "source_must_match_regex": "(?<![A-Za-z0-9])ISO\\s*9227(?![A-Za-z0-9])",
       "source_must_not_contain_any": ["中性", "乙酸", "铜加速", "NSS", "AASS", "CASS"],
-      "target_forbidden_regex": "\\b(?:NSS|AASS|CASS)\\b",
+      "target_forbidden_regex": "(?<![A-Za-z0-9])(?:NSS|AASS|CASS)(?![A-Za-z0-9])",
       "reason": "原文仅提及 ISO 9227 盐雾试验，未指定试验方法；禁止擅自缩写为 NSS/AASS/CASS 篡改技术标准。"
     }
   ],
