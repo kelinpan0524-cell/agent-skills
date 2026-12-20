@@ -1,14 +1,14 @@
 ---
 name: industrial-doc-translate
-description: 细分行业通用多格式翻译：面向汽配与制造业术语，支持表格、文档、PDF 与图片原样直翻、美化重排及双语对照，默认本机满血、支持云电脑轻量兜底，含自动询问、断点续传与语义质检。
-version: 1.1.2
+description: 细分行业通用多格式翻译：面向汽配与制造业术语，标配图文双语重排版（正文按标题段落重排，工程图、示意图、标识与密集数值表原件无损裁切嵌入防数字改错），亦支持表格与文档原样直翻、断点续传与语义质检。
+version: 1.2.0
 author: Kelin Pan (kelinpan0524-cell), Antigravity
 license: MIT
 platforms: [macos, linux, windows]
 metadata:
-  version: "1.1.2"
+  version: "1.2.0"
   display_name: 禾田多格式与图纸翻译
-  display_description: 面向汽配与制造业的中/英/德/西/俄五语多格式翻译（内置 250 条工业词库），支持 Word/Excel/PDF/云文档原样直翻（保公式样式）、美化双语对照及扫描带图表无损裁图重建，图纸与大量图片默认优先走豆包多模态视觉识图（零 PyTorch 依赖，保留本地 OCR 可选兜底）。
+  display_description: 面向汽配与制造业的中/英/德/西/俄五语多格式翻译（内置 250 条工业词库）。双语版与图文/扫描文档默认标配「图文双语重排版」：正文按标题/段落重排，工程图、示意图、标识及密集数值表从原件无损裁切原位嵌入（密集数值表优先保原表裁图防数字改错）；亦支持 Word/Excel/PDF 原样直翻与豆包多模态优先识图（零 PyTorch 依赖）。
   hermes:
     tags: [翻译, 制造业, 汽配, 术语, 多格式, Excel, PDF, Word, 图片]
     related_skills: []
@@ -64,11 +64,8 @@ bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/probe.py" <输入文
 ```
 
 2. **自动推荐最佳实践并询问用户**：按探查结果给出逐文件可执行方案，用户一键确认或只改其中一项（5 维正交配置见 [工作流与五维模式](references/workflow-and-modes.md)）：
-   - 翻什么（全文 / 指定页 / 风险抽样 / 指定表或图）
-   - 怎么排（原样直翻 / 美化重排）
-   - 怎么呈现（纯译文 / 上下双语 / 左右双语 / 工程图三件套）
-   - 怎么翻（目标语种 `zh`/`en`/`de`/`es`/`ru` + 行业词库包 + 本次指定译名 `--extra-terms`）
-   - 怎么执行（Agent 原生分批 / 并发 API / 断点续跑）
+   - **双语版 / 图文技术 PDF / 扫描件默认标配「图文双语重排版」**：正文按标题与段落重排，工程图、示意图、标识及表格从原件无损裁切后嵌入对应位置；**密集数值表优先保留原表裁切图**并配双语表头/注释放导读，严防 OCR 或视觉识图改错数字。
+   - 5 个独立维度：翻什么（全文 / 指定页 / 风险抽样）/ 怎么排（标配图文双语重排 / 原样直翻 / 逐条对照表）/ 怎么呈现（上下双语 / 左右双语 / 纯译文 / 工程图三件套）/ 怎么翻（`zh`/`en`/`de`/`es`/`ru` + 5 套词库 + `--extra-terms`）/ 怎么执行（Agent 分批 / 并发 API / 断点续跑）。
 
 3. **抽取建单与分批翻译**：**每个源文件建独立 `.sqlite` 任务库**（建单时冻结词库快照），按需组合 5 个内置词库包（共 250 条唯一工业术语）：
 
@@ -105,19 +102,23 @@ bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_xlsx.py" exp
 # Word：lxml 手术回填（保 mc:Ignorable/媒体/域/超链接/书签 + 1-to-1 同步 Fallback + 可选 LibreOffice 验真）
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_docx.py" apply <输入.docx> --db work/docx.sqlite --out work/out.docx --verify-libreoffice
 
-# PDF：原件副本试排回填（防误擦邻行锁定数字，溢出进 overflow.html，保链接/TOC 并子集化字体）；
-# 扫描页默认走豆包/多模态视觉模型；若扫描件表格里含大量须原样保留的商标/图标/产品小图，用 crop_visuals.py 无损裁图去边角残字后嵌回 HTML→Chrome 重建 PDF：
+# 标配：图文双语重排版（正文按标题/段落重排 + 工程图/示意图/标识/密集数值表从原件无损裁切原位嵌入）：
+#   1) 用 crop_visuals.py 按类型（drawing/diagram/dense_table/logo）无损裁图（工程图与密集表自动 >=300 DPI 且关闭边缘清理防误删数字）；
+#   2) 用 render_bilingual_doc.py 生成带目录、原位嵌图与密集表双语导读的精排双语 PDF + 离线 HTML：
+bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/crop_visuals.py" <原件.pdf> --spec work/crops.json --out-dir work/assets
+bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/render_bilingual_doc.py" --doc work/bilingual_doc.json --assets work/assets/assets_manifest.json --out work/bilingual.pdf --layout stacked
+
+# PDF 原样直翻（仅文字版需保原版面时使用；溢出进 overflow.html，保链接/TOC 并子集化字体）：
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_pdf.py" apply <输入.pdf> --db work/pdf.sqlite --out work/out.pdf --overflow-html work/overflow.html
-bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/crop_visuals.py" <扫描.pdf> --spec work/crops.json --out-dir work/assets
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_pdf.py" run-babeldoc <输入.pdf> --out-dir work/babeldoc --packs "$PACKS"
 
-# 图片：工程图默认三件套；白底铭牌仅限无损 .png 原位替字（保 RGBA + 落盘重读像素 Diff=0）；宣传图 2× 重排
+# 图片：单张工程图可选三件套，多图/图文报告默认走上方标配图文双语重排版；白底铭牌仅限无损 .png 原位替字
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_image.py" render-three-piece <输入.png> --db work/img.sqlite --out-dir work/three_piece
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_image.py" render-inplace <输入.png> --db work/img.sqlite --out work/out.png --legend-out work/legend.html
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_image.py" render-poster <输入.png> --db work/img.sqlite --out work/poster.png --theme industrial-red
 
-# 模式 B 美化排版与双语对照（Chrome HTML→PDF 或 Typst 多页手册，覆盖清单 missing=0 & 独立统计 failed_count）
-bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/render_beautify.py" --db work/pdf.sqlite --out work/beautified.pdf --engine chrome --layout side-by-side --coverage work/coverage.json
+# 逐条审查对照表 / 百页纯文字 Typst 手册（从 SQLite 直接导出，覆盖清单 missing=0 & 独立统计 failed_count）
+bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/render_beautify.py" --db work/pdf.sqlite --out work/review_table.pdf --engine chrome --layout side-by-side --coverage work/coverage.json
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/manifest.py" export-html --db work/xlsx.sqlite --out work/bilingual_report.html --mode side-by-side
 ```
 
@@ -134,7 +135,7 @@ bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/manifest.py" status 
 - **不放行 QA 失败译文**：所有回填与美化输出严格走状态白名单 `('done', 'needs_review')`，`failed` 项一律保原文并标红 `[QA FAILED]`。
 - **不擅自缩小技术标准或改错工程量**：严禁将 `ISO 9227` 缩成 `NSS`；严拦截负号（`-40 °C`）、严格比较符（`<`/`>`）与公差基准值（`85 ±5 N·m`）改动。
 - **不物理拆页毁 PDF 链接或误擦邻行数字**：大 PDF 完整副本试排并子集化字体，擦除框与邻行文字相交即放弃擦除转外置对照。
-- **工程图绝不用 AI 生图重绘**：原图永远只读零改动；原位替字仅限无损 PNG（保留 RGBA）且落盘重读强验像素 Diff = 0。
+- **工程图、示意图、标识绝不 AI 重绘，密集数值表优先保原表裁图**：原图只读零改动，一律由 `crop_visuals.py` 无损裁切后原位嵌入双语正文；密集数值参数/公差表默认保留原表裁切图并配双语表头与注释导读，避免 OCR/视觉识图改错数字；原位替字仅限白底无损 PNG 且落盘强验像素 Diff = 0。
 
 ## Verification
 

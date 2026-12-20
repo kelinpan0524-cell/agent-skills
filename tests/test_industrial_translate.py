@@ -33,10 +33,12 @@ import adapter_docx as ad  # noqa: E402
 import adapter_image as ai  # noqa: E402
 import adapter_pdf as apdf  # noqa: E402
 import adapter_xlsx as ax  # noqa: E402
+import crop_visuals as cv  # noqa: E402
 import glossary_qa as gqa  # noqa: E402
 import manifest as mf  # noqa: E402
 import probe as pr  # noqa: E402
 import render_beautify as rb  # noqa: E402
+import render_bilingual_doc as rbd  # noqa: E402
 import translate_api as tapi  # noqa: E402
 
 
@@ -835,7 +837,130 @@ def run_all() -> None:
         # 4. Codex P0-01 + P1-01..P1-14 对抗回归
         _test_codex_adversarial(t, env)
 
-    print("✓ ALL regression tests passed (E01-E04/Q01-Q03/L01-L03/V01 + Codex R1/R2/R3 all items)")
+        # 5. v1.2.0 标配图文双语重排版（无损裁图分类型护边缘 + 密集数值表原图保真 + 缺图/QA 拦截 + 真实 Chrome PDF）
+        _test_bilingual_illustrated_default(t, env)
+
+    print("✓ ALL regression tests passed (E01-E04/Q01-Q03/L01-L03/V01 + Codex R1/R2/R3 + v1.2.0 bilingual illustrated default)")
+
+
+def _test_bilingual_illustrated_default(t: Path, env: dict) -> None:
+    bt = t / "bilingual_default"
+    bt.mkdir(parents=True, exist_ok=True)
+    assets_manifest = bt / "assets" / "assets_manifest.json"
+    if env["python_libs"].get("PIL"):
+        from PIL import Image, ImageDraw  # type: ignore
+
+        src_img = bt / "synthetic_spec_page.png"
+        im = Image.new("RGB", (900, 760), (255, 255, 255))
+        dr = ImageDraw.Draw(im)
+        # 区域 1: 工程示意图 (y=20..240)，底边贴着模拟细小尺寸数字
+        dr.rectangle([(60, 40), (420, 210)], outline=(15, 23, 42), width=3)
+        dr.ellipse([(150, 75), (330, 175)], outline=(29, 78, 216), width=3)
+        dr.line([(60, 125), (420, 125)], fill=(100, 116, 139), width=1)
+        dr.rectangle([(210, 224), (242, 231)], fill=(15, 23, 42))
+        # 区域 2: 密集数值表 (y=260..520)，顶部和底部都有模拟数值小块
+        dr.rectangle([(60, 280), (840, 495)], outline=(15, 23, 42), width=2)
+        for ry in (325, 368, 411, 454):
+            dr.line([(60, ry), (840, ry)], fill=(148, 163, 184), width=1)
+        for cx in (220, 380, 540, 690):
+            dr.line([(cx, 280), (cx, 495)], fill=(148, 163, 184), width=1)
+        dr.rectangle([(80, 504), (112, 511)], fill=(15, 23, 42))
+        # 区域 3: 小标识图标 (y=550..720)，底部故意放模拟被截半截的邻行残字
+        dr.polygon([(200, 570), (145, 665), (255, 665)], outline=(0, 0, 0), fill=(255, 255, 255))
+        dr.ellipse([(186, 610), (214, 650)], fill=(0, 0, 0))
+        dr.rectangle([(155, 715), (178, 718)], fill=(0, 0, 0))
+        im.save(src_img)
+
+        crop_res = cv.crop_visual_regions(
+            src_img,
+            [
+                {"id": "fig_arm", "kind": "drawing", "page": 1, "bbox": [50, 25, 440, 238], "units": "px",
+                 "caption_src": "Fig. 1 Control Arm Section", "caption_tgt": "图 1 控制臂剖面示意图"},
+                {"id": "tbl_torque", "kind": "dense_table", "page": 1, "bbox": [50, 270, 850, 518], "units": "px",
+                 "caption_src": "Table 1 Torque Matrix", "caption_tgt": "表 1 扭矩与公差数值矩阵"},
+                {"id": "mark_owl", "kind": "logo", "page": 1, "bbox": [125, 555, 275, 719], "units": "px"},
+            ],
+            bt / "assets",
+            pad=6,
+            trim_edge_noise=True,
+        )
+        assert crop_res["count"] == 3
+        man = json.loads(assets_manifest.read_text(encoding="utf-8"))
+        assert man["assets"]["fig_arm"]["trim_edge_noise"] is False and man["assets"]["fig_arm"]["dpi"] >= 300
+        assert man["assets"]["tbl_torque"]["trim_edge_noise"] is False and man["assets"]["tbl_torque"]["dpi"] >= 300
+        assert man["assets"]["mark_owl"]["trim_edge_noise"] is True
+        # 验证 dense_table 保留了底部贴边数值，而 logo 清掉了底部邻行残字
+        assert man["assets"]["tbl_torque"]["height"] >= 245, f"dense_table edge trimmed: {man['assets']['tbl_torque']}"
+        assert man["assets"]["mark_owl"]["height"] < 125, f"logo stray edge text not cleaned: {man['assets']['mark_owl']}"
+    else:
+        tiny_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAADElEQVR4nGNgGAWjAAAABQABfM1w7wAAAABJRU5ErkJggg=="
+        assets_manifest.parent.mkdir(parents=True, exist_ok=True)
+        assets_manifest.write_text(json.dumps({"source": "demo.png", "count": 3, "assets": {
+            "fig_arm": {"id": "fig_arm", "kind": "drawing", "data_uri": tiny_png},
+            "tbl_torque": {"id": "tbl_torque", "kind": "dense_table", "data_uri": tiny_png},
+            "mark_owl": {"id": "mark_owl", "kind": "logo", "data_uri": tiny_png},
+        }}), encoding="utf-8")
+
+    doc_json = bt / "bilingual_doc.json"
+    doc_json.write_text(json.dumps({
+        "schema": "bilingual_document_v1",
+        "title_tgt": "底盘控制臂装配技术规范（中英双语版）",
+        "title_src": "Chassis Control Arm Assembly Technical Specification",
+        "subtitle": "DEMO-SPEC-120 Rev.A",
+        "source_file": "synthetic_spec_page.png",
+        "source_lang": "en",
+        "target_lang": "zh",
+        "blocks": [
+            {"type": "heading", "level": 1, "src": "1. Scope & General", "tgt": "1. 适用范围与总则"},
+            {"type": "paragraph", "src": "This specification defines torque and marking rules for control arm assemblies.",
+             "tgt": "本规范规定了控制臂总成的拧紧扭矩与永久标识要求。"},
+            {"type": "callout", "tone": "warn", "title_tgt": "关键安全提示", "title_src": "Safety Notice",
+             "src": "Do not reuse prevailing torque lock nuts after disassembly.", "tgt": "拆卸后严禁重复使用防松锁紧螺母。"},
+            {"type": "heading", "level": 1, "src": "2. Engineering Drawing", "tgt": "2. 工程示意图"},
+            {"type": "drawing", "asset_id": "fig_arm", "caption_src": "Fig. 1 Control Arm Section", "caption_tgt": "图 1 控制臂剖面示意图",
+             "callouts": [{"label": "A", "src": "Rubber Bushing", "tgt": "橡胶衬套"}, {"label": "B", "src": "Ball Stud", "tgt": "球头销"}]},
+            {"type": "heading", "level": 1, "src": "3. Torque & Tolerance Matrix", "tgt": "3. 扭矩与公差数值表"},
+            {"type": "dense_table", "asset_id": "tbl_torque", "caption_src": "Table 1 Torque Matrix", "caption_tgt": "表 1 扭矩与公差数值矩阵",
+             "headers_guide": [{"col": "Col 1", "src": "Fastener Size", "tgt": "紧固件规格"}, {"col": "Col 2", "src": "Tightening Torque", "tgt": "拧紧扭矩", "unit": "N·m"}],
+             "notes": [{"src": "All tests at 23 ±2 °C.", "tgt": "全部测试均在 23 ±2 °C 条件下进行。"}]},
+            {"type": "table", "caption_tgt": "表 2 标识与打标要求", "caption_src": "Table 2 Marking Requirements",
+             "headers": [{"src": "Mark", "tgt": "原件标识"}, {"src": "Requirement", "tgt": "打标要求"}],
+             "rows": [[{"asset_id": "mark_owl"}, {"src": "Laser mark depth >= 0.08 mm", "tgt": "激光打标深度 >= 0.08 mm", "highlight": True}]]},
+            {"type": "table", "caption_tgt": "表 3 故意纯数字表测试告警",
+             "headers": ["A", "B", "C", "D"],
+             "rows": [["10.5", "20.0", "85 ±5", "120"], ["11.2", "21.5", "90 ±5", "125"], ["12.0", "22.0", "95 ±5", "130"]]},
+            {"type": "paragraph", "src": "Unverified clause", "tgt": "BAD_UNSAFE_TEXT", "status": "failed"},
+        ],
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 1) HTML + QA/密集表告警验证 + side-by-side 布局验证
+    res_sbs = rbd.render_bilingual_document(doc_json, bt / "out_sbs.html", assets_path=assets_manifest, layout="side-by-side")
+    sbs_html = Path(res_sbs["html"]).read_text(encoding="utf-8")
+    assert "toc-box" in sbs_html and "原表无损裁图" in sbs_html and "cell-img" in sbs_html
+    assert "[QA FAILED] Unverified clause" in sbs_html and "BAD_UNSAFE_TEXT" not in sbs_html
+    assert res_sbs["coverage"]["embedded_visuals"] == 3 and res_sbs["coverage"]["dense_table_crops"] == 1
+    assert res_sbs["coverage"]["failed_count"] == 1 and len(res_sbs["coverage"]["dense_table_warnings"]) == 1
+
+    # 2) 真实 Chrome PDF + 2x PNG 预览验证
+    if env["unlocked"]["L1_browser_beautify"]:
+        pdf_out = bt / "out_stacked.pdf"
+        res_pdf = rbd.render_bilingual_document(doc_json, pdf_out, assets_path=assets_manifest, layout="stacked", theme="industrial-red")
+        assert pdf_out.is_file() and pdf_out.read_bytes()[:5] == b"%PDF-"
+        assert res_pdf["preview_png"] and Path(res_pdf["preview_png"]).stat().st_size > 1000
+
+    # 3) 安全门禁：禁止覆写输入 JSON 与禁止缺图
+    try:
+        rbd.render_bilingual_document(doc_json, doc_json, assets_path=assets_manifest)
+        raise AssertionError("render_bilingual_document must reject overwriting input --doc")
+    except RuntimeError:
+        pass
+    bad_doc = bt / "bad_missing.json"
+    bad_doc.write_text(json.dumps({"blocks": [{"type": "drawing", "asset_id": "nonexistent"}]}), encoding="utf-8")
+    try:
+        rbd.render_bilingual_document(bad_doc, bt / "bad.html", assets_path=assets_manifest)
+        raise AssertionError("render_bilingual_document must reject missing asset_id")
+    except RuntimeError:
+        pass
 
 
 if __name__ == "__main__":

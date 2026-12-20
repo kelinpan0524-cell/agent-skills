@@ -1839,6 +1839,7 @@ def run_scenario_6_budgets_and_packs() -> dict:
         "adapter_docx.py": 480, "adapter_xlsx.py": 500, "adapter_pdf.py": 460,
         "manifest.py": 460, "glossary_qa.py": 460, "translate_api.py": 460,
         "adapter_image.py": 420, "render_beautify.py": 400, "probe.py": 340,
+        "crop_visuals.py": 420, "render_bilingual_doc.py": 460,
     }
     line_counts = {}
     for fname, limit in budgets.items():
@@ -1881,7 +1882,7 @@ def run_scenario_6_budgets_and_packs() -> dict:
     # P2 验证：doctor.sh run 统一解释器入口正常跑通
     doc_sh = SCRIPTS / "doctor.sh"
     res = subprocess.run(["bash", str(doc_sh), "run", "probe.py", "--env-only"], capture_output=True, text=True, timeout=30)
-    assert res.returncode == 0 and json.loads(res.stdout)["versions"]["build_version"] == "1.0.0"
+    assert res.returncode == 0 and json.loads(res.stdout)["versions"]["build_version"] == pr.VERSIONS["build_version"]
 
     return {
         "scenario": "S6_budgets_packs_and_doctor_run",

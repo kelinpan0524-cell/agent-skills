@@ -19,7 +19,7 @@ bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/probe.py" <输入文
 | 档位 | 适用人群与环境 | 包含组件 | 解锁能力 |
 | --- | --- | --- | --- |
 | **L0 零安装基础层** | 任何带 Python 3.10+ 的机器、**云电脑 Fallback** | **100% Python 标准库**（`python3 -I -S` 断网可跑） | 环境与文件探查、Excel/Word 文本抽取、图片 `--ocr json` 建单、5 包 250 词库与快照冻结、SQLite 清单/断点恢复、并发 API 执行器、语义 QA、BabelDOC 词表导出与 HTML 对照生成 |
-| **L1 浏览器排版层** | 本机自带 Chrome 或云电脑自带 Chromium | 系统已有 Chrome / Chromium（零额外装包） | `render_beautify.py --engine chrome` 5 语种精排 PDF/2× PNG、宣传图 2× 重排、双语图例渲染 |
+| **L1 浏览器排版层** | 本机自带 Chrome 或云电脑自带 Chromium | 系统已有 Chrome / Chromium（零额外装包） | 标配图文双语重排（`render_bilingual_doc.py`，正文重排 + 无损裁图嵌入）、`render_beautify.py --engine chrome` 5 语种精排 PDF/2× PNG、宣传图 2× 重排、双语图例渲染 |
 | **L2 本机推荐主力层（`--setup core-lite`）** | **默认本机电脑推荐安装**（独立 `.venv`，约 90 MB，**零 PyTorch 依赖**） | `lxml`、`pymupdf`、`pdfplumber`、`pikepdf`、`pypdfium2`、`openpyxl`、`python-docx`、`docxtpl`、`pillow`、`pyyaml`、`httpx`、`openai` | Word/Excel 手术级保真回填（护 `DISPIMG`/`richData`/`mc:Ignorable`/`w:sdt`）与独立 `.xlsx` 对照表、PDF 风险抽样/邻行防误擦试排/字体子集化；图片/图纸/扫描 PDF **默认优先走豆包或宿主多模态视觉模型识图** |
 | **L3 本机高阶可选层（`--setup pro`）** | 有复杂多栏数字 PDF、百页双语手册或老 `.doc/.xls` / Office 转 PDF 需求时按需安装 | `pdf2zh-next`（BabelDOC）、`typst`、`libreoffice`（不含 `docling`） | 多栏数字 PDF 高保真直翻、百页手册 Typst 秒级双语编译（缺 `typst` 自动回退 `chrome`）、老格式升格与 `--verify-libreoffice` 隔离转 PDF 验真 |
 
@@ -50,6 +50,6 @@ bash "$SKILL_DIR/scripts/doctor.sh" --setup ocr                                 
 ## 四、云电脑 Fallback 降级、版本与字体注意
 
 - **诚实降级**：当云电脑未预装 `lxml` / `PyMuPDF` / `RapidOCR` 时，原位写回脚本明确报错拒绝冒险写入（严禁用标准库 `ElementTree` 回写 Word/Excel），改为交付独立双语 HTML、Chrome 美化排版，或导出 SQLite 任务包回本机继续高保真回填（零重复翻译）。
-- **4 版本戳防旧 VM 缓存冲突**：每次探查打印 `build_version`（`1.1.2`）、`glossary_version`、`template_version`、`manifest_schema_version`；旧版脚本打开高版本任务库直接拒写。
+- **4 版本戳防旧 VM 缓存冲突**：每次探查打印 `build_version`（`1.2.0`）、`glossary_version`、`template_version`（`1.1.0`）、`manifest_schema_version`；旧版脚本打开高版本任务库直接拒写。
 - **5 语种字体覆盖**：Chrome / Typst 模板均优先加载比例拉丁/西里尔字体（`Helvetica Neue` / `Arial` / `DejaVu Sans`），再回退 CJK 字体（`Hiragino Sans GB` / `PingFang SC` / `Noto Sans CJK SC`），确保中、英、德（`äöüß` 与长复合词折行）、西（`áéíóúñ¿¡`）、俄（西里尔字母）及工程符号（`Ø±≥≤Ra`）排版清晰。
 - **macOS Headless LibreOffice CJK 字体（已知 P2 边界）**：在 macOS 上用无头 `soffice --headless --convert-to pdf` 渲染含中文的 Word/Excel 预览时，若发现系统未自动挂载中文字体，可通过 `FONTCONFIG_FILE` 指向含 `/System/Library/Fonts` 与 `/Library/Fonts` 的临时配置即可正常出字（源 `.docx`/`.xlsx` 文件本身无损）。
