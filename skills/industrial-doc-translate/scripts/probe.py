@@ -206,13 +206,13 @@ def inspect_pdf(path: Path, env: dict) -> dict:
             doc.close()
             info.update({"pages": pages, "sampled_text_pages": f"{text_pages}/{sample_n}", "sampled_image_pages": f"{image_pages}/{sample_n}", "has_links": has_links})
             if text_pages == 0:
-                info["recommended"] = "扫描件/图纸 PDF：默认走标配图文双语重排版（多模态每批 3-6 页识图翻译正文按标题/段落重排，工程图/示意图/标识与密集数值表用 crop_visuals.py 原件无损裁切嵌入，密集数值表优先保原表裁图防数字改错）"
+                info["recommended"] = "扫描件/图纸 PDF（不可原位改字）：默认走标配图文双语重排版（多模态每批 3-6 页识图翻译正文按标题/段落重排，工程图/示意图/标识与密集数值表用 crop_visuals.py 原件无损裁切嵌入，密集数值表优先保原表裁图防数字改错）"
             elif pages > 30:
-                info["recommended"] = "大页数技术 PDF：建议风险抽样试翻 3 页确认词表，再按需选标配图文双语重排版（密集数值表保原表裁图）或副本试排原样直翻"
+                info["recommended"] = "大页数电子版 PDF：默认优先原件格式直翻（建议先风险抽样试翻 3 页确认词表，再副本试排/BabelDOC 原位直翻）；若要交付双语版或原位过密，改走标配图文双语重排版（密集数值表保原表裁图）"
             elif image_pages > 0:
-                info["recommended"] = "图文技术 PDF：双语版默认标配图文双语重排版（正文按标题/段落重排，工程图/示意图/标识及密集数值表无损裁切嵌入原位）；如需保持原版面也可选 BabelDOC/PyMuPDF 原样直翻"
+                info["recommended"] = "可编辑电子版图文 PDF：默认优先原件格式直翻（BabelDOC / PyMuPDF 副本试排保原版面与插图）；若要交付双语版或原位过密塞不下，改走标配图文双语重排版（工程图/示意图/密集数值表无损裁切嵌入）"
             else:
-                info["recommended"] = "纯文字数字 PDF：可走标配双语重排版（标题/段落重排），或用 BabelDOC/PyMuPDF 副本试排原样直翻"
+                info["recommended"] = "可编辑电子版文字 PDF：默认优先原件格式直翻（BabelDOC / PyMuPDF 副本试排保原版面）；如需双语版，改走标配图文双语重排版"
             return info
         except Exception as exc:
             info["error"] = str(exc)

@@ -24,15 +24,15 @@
 
 ## 三、PDF（`adapter_pdf.py`）
 
-- **只切任务、不物理拆页**：`--pages preview-risk` 自动跳过封面目录抽选正文/密表/图文各 1 页，在完整原件副本按页回填并执行 `subset_fonts()` 压缩体积。
+- **全局第一默认：可编辑电子版 PDF 优先原件格式直翻**（只切任务、不物理拆页）：凡含可选文字层的电子版 PDF（含图文电子版），只要能原位翻，默认优先使用 `adapter_pdf.py apply`（副本试排保护邻行）或 `run-babeldoc`（`pdf2zh_next` 多栏直翻）保持原版面、插图、链接与 TOC 并子集化字体；大页数可先用 `--pages preview-risk` 抽样试翻 3 页。
 - **副本试排与邻行保护闸门**：`apply` 保护与链接 `rect`、插图 `bbox` 或**任何其他未选中文字块/字符 bbox** 相交的区域（杜绝密表误擦邻行锁定数字）；先在临时空白页试排 `insert_htmlbox` 校验 `spare_height >= 0`、`scale >= 0.55`、`>= 5.0pt`，通过才采样底色回填，否则保留原文并写入 `--overflow-html`；写后重新抽字复核所有 `translatable=0` 锁定数字/件号 100% 存活。
-- **标配：图文双语重排版（扫描 PDF、图文技术规范与双语版默认）**：
-  - 扫描页（`needs_ocr`）、工程图纸与图文规范**默认优先交给豆包/宿主多模态视觉模型结合 5 套工业词库读取与翻译**（本地 RapidOCR 仅作纯离线可选兜底），正文按标题层级、段落、列表与警示框重新排版，并由 `crop_visuals.py` + `render_bilingual_doc.py` 交付精排双语 PDF 与离线 HTML。
+- **标配：图文双语重排版（扫描件 PDF、要交付双语版、或原位过密塞不下时默认）**：
+  - 扫描页（`needs_ocr`）、不可原位改字的图纸 PDF，或明确要求输出**中英/多语种双语版**时，**默认优先交给豆包/宿主多模态视觉模型结合 5 套工业词库读取与翻译**（本地 RapidOCR 仅作纯离线可选兜底），正文按标题层级、段落、列表与警示框重新排版，并由 `crop_visuals.py` + `render_bilingual_doc.py` 交付精排双语 PDF 与离线 HTML。
   - **三类原件视觉块无损裁切策略（`crop_visuals.py`）**：
     1. **工程图 / 示意图（`kind: "drawing" | "diagram" | "figure"`）**：自动 ≥ 300 DPI 无损裁切并**默认关闭边缘残字清理**（绝不误删图框附近的尺寸数字与基准符号），原位嵌入正文并配双语图题及 `callouts` 标注对照，**绝不用 AI 重画**。
     2. **密集数值表（`kind: "dense_table"`）**：公差表、扭矩/性能参数矩阵、扫描数值大表**默认优先保留原表无损裁切图**（≥ 300 DPI、关闭边缘清理、零像素失真），仅在卡片下方配双语表头导读（`headers_guide`）与双语表注（`notes`），从源头杜绝 OCR/视觉识图改错数字；若误将高密度数字表写成纯文字 `table`，`render_bilingual_doc.py` 会自动输出 `dense_table_warnings` 告警。
     3. **标识 / 商标 / 冲压记号（`kind: "logo" | "stamp" | "icon"`）**：自动开启上下边缘残字清理并统一留白，既可独立成块，也可原样嵌入轻量双语文字表（`table`）单元格（完整覆盖扫描带商标规范表重建）。
-  - 复杂多栏数字 PDF 若明确需要原版面直翻，支持 `export-babeldoc-glossary` 与 `run-babeldoc`（`pdf2zh_next`）；`parse-docling` 因强依赖 PyTorch 仅保留作纯离线手动兜底。
+  - `parse-docling` 因强依赖 PyTorch 仅保留作纯离线手动兜底。
 
 ## 四、图片与扫描件翻译（多模态视觉模型优先，本地 OCR 仅作离线/坐标兜底）
 
