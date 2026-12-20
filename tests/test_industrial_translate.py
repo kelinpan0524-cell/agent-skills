@@ -39,6 +39,8 @@ import manifest as mf  # noqa: E402
 import probe as pr  # noqa: E402
 import render_beautify as rb  # noqa: E402
 import render_bilingual_doc as rbd  # noqa: E402
+import render_preserve_layout as rpl  # noqa: E402
+import generate_mode_preview as gmp  # noqa: E402
 import translate_api as tapi  # noqa: E402
 
 
@@ -865,7 +867,10 @@ def run_all() -> None:
         # 6. v1.2.0 标配图文双语重排版（无损裁图分类型护边缘 + 密集数值表原图保真 + 缺图/QA 拦截 + 真实 Chrome PDF）
         _test_bilingual_illustrated_default(t, env)
 
-    print("✓ ALL regression tests passed (E01-E04/Q01-Q03/L01-L03/V01 + Codex R1/R2/R3 + DE-XML/Decimal/ZF-STD + v1.2.0 bilingual illustrated)")
+        # 7. v1.3.0 扫描件原版式保护模式 + 选型对比预览板回归（零重叠、防贴膏药底色采样、QA 拦截、spread 对开与对比拼板）
+        _test_preserve_layout_and_preview(t, env)
+
+    print("✓ ALL regression tests passed (E01-E04/Q01-Q03/L01-L03/V01 + Codex R1/R2/R3 + DE-XML/Decimal/ZF-STD + v1.2/v1.3 dual modes)")
 
 
 def _test_bilingual_illustrated_default(t: Path, env: dict) -> None:
@@ -986,6 +991,77 @@ def _test_bilingual_illustrated_default(t: Path, env: dict) -> None:
         raise AssertionError("render_bilingual_document must reject missing asset_id")
     except RuntimeError:
         pass
+
+
+def _test_preserve_layout_and_preview(t: Path, env: dict) -> None:
+    pt = t / "preserve_v13"
+    pt.mkdir(parents=True, exist_ok=True)
+    src_img = pt / "scan_demo.png"
+    if env["python_libs"].get("PIL"):
+        from PIL import Image, ImageDraw  # type: ignore
+        im = Image.new("RGB", (800, 1000), (246, 246, 244))
+        dr = ImageDraw.Draw(im)
+        # 干净浅灰底正文区 + 杂乱条纹区（测试防贴膏药退避） + 保护数值表区
+        dr.rectangle([(40, 40), (760, 120)], fill=(246, 246, 244))
+        for xx in range(40, 760, 6):
+            dr.line([(xx, 200), (xx, 300)], fill=(20, 20, 20) if (xx // 6) % 2 == 0 else (240, 240, 240), width=3)
+        dr.rectangle([(40, 500), (760, 860)], outline=(15, 23, 42), width=3, fill=(255, 255, 255))
+        im.save(src_img)
+    else:
+        import base64 as _b64
+        src_img.write_bytes(_b64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAADElEQVR4nGNgGAWjAAAABQABfM1w7wAAAABJRU5ErkJggg=="))
+
+    spec_p = pt / "preserve_spec.json"
+    spec_p.write_text(json.dumps({
+        "schema": "preserve_layout_v1", "title": "扫描规范原版式保护测试", "source_lang": "de", "target_lang": "zh",
+        "pages": [{
+            "page": 1,
+            "text_regions": [
+                {"id": "clean_h", "bbox": [50, 45, 920, 115], "src": "1. Scope", "tgt": "1. 适用范围", "role": "heading"},
+                {"id": "noisy_p", "bbox": [60, 210, 900, 290], "src": "Noisy stripe text", "tgt": "杂乱底纹上的字"},
+                {"id": "overlap_tbl", "bbox": [100, 540, 400, 620], "src": "Inside Table", "tgt": "误覆盖表格"},
+                {"id": "failed_p", "bbox": [50, 130, 900, 180], "src": "Unsafe item", "tgt": "BAD_TRANSLATION", "status": "failed"},
+            ],
+            "protected_regions": [{
+                "id": "tbl1", "kind": "dense_table", "bbox": [45, 495, 955, 865], "label": "表 1",
+                "caption_tgt": "表 1 扭矩数值矩阵", "headers_guide": [{"col": "Col 1", "src": "Torque", "tgt": "拧紧扭矩", "unit": "N·m"}],
+            }],
+        }],
+    }, ensure_ascii=False), encoding="utf-8")
+
+    res_html = rpl.render_preserve_layout(src_img, spec_p, pt / "out_pres.html", mode="inline-footer")
+    cov = res_html["coverage"]
+    html_txt = Path(res_html["html"]).read_text(encoding="utf-8")
+    assert cov["protected_regions_verified"] == 1 and cov["protected_overlaps"] == 0 and cov["failed_count"] == 1
+    assert "避让保护区外置" in html_txt and "[QA FAILED] Unsafe item" in html_txt and "BAD_TRANSLATION" not in html_txt
+    if env["python_libs"].get("PIL"):
+        assert cov["inplace_applied"] == 1 and cov["fallback_to_notes"] == 3 and "防贴膏药外置" in html_txt
+        assert "rgb(246, 246, 244)" in html_txt
+
+    # spread 对开模式 + 禁止覆写输入
+    res_sp = rpl.render_preserve_layout(src_img, spec_p, pt / "out_spread.html", mode="spread")
+    assert "spread-grid" in Path(res_sp["html"]).read_text(encoding="utf-8")
+    try:
+        rpl.render_preserve_layout(src_img, spec_p, src_img)
+        raise AssertionError("render_preserve_layout must reject overwriting source")
+    except RuntimeError:
+        pass
+
+    # Chrome PDF + 对比拼板测试
+    if env["unlocked"]["L1_browser_beautify"]:
+        res_pdf = rpl.render_preserve_layout(src_img, spec_p, pt / "out_pres.pdf", mode="inline-footer")
+        assert Path(res_pdf["pdf"]).read_bytes()[:5] == b"%PDF-" and res_pdf["preview_png"]
+        board = gmp.build_comparison_board(
+            [
+                {"badge": "原件", "name": "扫描原件", "image": str(src_img), "best_for": "参考", "pros": ["原图"]},
+                {"badge": "模式 1", "name": "原版式保护", "image": res_pdf["preview_png"], "best_for": "保原貌", "pros": ["零改表"]},
+            ],
+            pt / "cmp.html", pt / "cmp.png",
+        )
+        assert Path(board["html"]).is_file() and board["png"] and Path(board["png"]).stat().st_size > 1000
+    # 内置预览案例文件存在校验
+    assert (SKILL_DIR / "examples" / "mode_comparison_preview.png").is_file()
+    assert (SKILL_DIR / "examples" / "mode_comparison_preview.html").is_file()
 
 
 if __name__ == "__main__":

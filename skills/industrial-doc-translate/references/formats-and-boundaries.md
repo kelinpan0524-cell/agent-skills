@@ -47,11 +47,16 @@
    - 铭牌紧凑原框为守住 `outside_mask_max_diff == 0` 会自动缩字，较长德/英/西/俄译文在窄框内字号偏小但完整无截断；
    - 部分中文字体下 RapidOCR 可能将全角中点 `N·m` 识别为 `N. m`，关键工程图纸建议默认走三件套或人工复核 OCR 文本。
 
-## 五、标配图文双语重排与逐条审查双引擎
+## 五、扫描件双模式（原版式保护 / 图文重排）与逐条审查引擎
 
-1. **标配图文双语重排版（`render_bilingual_doc.py` + `templates/bilingual_doc.html`）**：
-   - 面向**中英 / 多语种双语版**正式阅读与对外交付：按标题（自动生成目录）、段落、列表、警示框与轻量表重排正文（默认 `stacked` 上下双语竖排，也支持 `side-by-side` 左右双语横排与 `monolingual` 纯译文）；工程图、示意图、标识及密集数值表通过 `assets_manifest.json` 无损 base64 内联嵌入原位（零裂图、离线单文件可看）。
+1. **扫描件原版式保护模式（`render_preserve_layout.py` + `templates/preserve_layout.html`）**：
+   - 以原件扫描页为底纸，白底/纯色宽松正文采用矢量文字原位替换（可复制可搜索，自动采样周边纸色防白膏药，支持 `highlight: true` 保留修订黄底高亮）；数值表、工程图、材料表整块保留原图像素一刀不动，并在页底导读卡（`inline-footer`）或对开右页（`spread`）附中文表头、标注对照与注释。
+   - 硬门禁：受保护区与任意原位文字框重叠检测 `protected_overlaps == 0`（相交自动外置拒贴）；复杂底纹（边界标准差超阈值）自动外置防贴膏药；QA `failed` 项拒贴原图并红标 `[QA FAILED]`。
+2. **图文双语 / 纯中文重排版（`render_bilingual_doc.py` + `templates/bilingual_doc.html`）**：
+   - 面向**中英 / 多语种双语版**或希望摆脱老旧扫描底纹的正式阅读交付：按标题（自动生成目录）、段落、列表、警示框与轻量表重排正文（`stacked` 上下双语 / `side-by-side` 左右双语 / `monolingual` 纯中文）；工程图、示意图、标识及密集数值表通过 `assets_manifest.json` 无损 base64 内联嵌入原位（零裂图、离线单文件可看）。
    - 强门禁：引用缺失 `asset_id` 直接阻断报错；任意块/单元格 `status == "failed"` 一律保原文并红标 `[QA FAILED]`；高密度数字文字表自动触发 `dense_table_warnings` 提醒改用 `dense_table` 原表裁图；无 Chrome 环境可传 `--allow-html-only` 交付完整离线单文件 HTML。
-2. **SQLite 逐条审查对照表 / 百页纯文字手册（`render_beautify.py`）**：
+3. **选型对比预览器（`generate_mode_preview.py` + `examples/mode_comparison_preview.*`）**：
+   - 内置 100% 虚构双栏德英规范实跑的 4 栏对比预览图与交互 HTML（点击可放大），也支持对客户真实文件第 1 页现拼专属对比预览页，先看效果再开工。
+4. **SQLite 逐条审查对照表 / 百页纯文字手册（`render_beautify.py`）**：
    - **Chrome / Typst 双引擎**：`--engine chrome` 用 `templates/industrial.html` 出逐条序号/定位对照 PDF；`--engine typst` 用 `templates/industrial.typ` 秒级编译百页纯文字手册（含 TOC 书签与跨页重复表头），无 `typst` 自动回退 `chrome`。两套模板均针对 5 官方 LTR 语种（`zh`/`en`/`de`/`es`/`ru`）优化了西里尔/拉丁字体栈、西语重音（`áéíóúñ¿¡`）与德语长复合词折行（`äöüß`、`overflow-wrap: anywhere; hyphens: auto`）。
    - **状态白名单与原文覆盖清单**：严格只放行 `status IN ('done', 'needs_review')`；`failed` 项显示原文并标红 `[QA FAILED]`，绝不输出错误译文，在 `coverage_report.json` 单独记为 `failed_count`（不计入 `translated_rendered`），并强断言 `missing_count == 0`。
