@@ -24,16 +24,19 @@
 
 ## 三、PDF（`adapter_pdf.py`）
 
-- **只切任务、不物理拆页**：`--pages preview-risk` 自动跳过封面目录抽选正文/密表/图文各 1 页，在完整原件副本按页回填并执行 `subset_fonts()` 压缩体积。
+- **全局第一默认：可编辑电子版 PDF 优先原件格式直翻**（只切任务、不物理拆页）：凡含可选文字层的电子版 PDF（含图文电子版），只要能原位翻，默认优先使用 `adapter_pdf.py apply`（副本试排保护邻行）或 `run-babeldoc`（`pdf2zh_next` 多栏直翻）保持原版面、插图、链接与 TOC 并子集化字体；大页数可先用 `--pages preview-risk` 抽样试翻 3 页。
 - **副本试排与邻行保护闸门**：`apply` 保护与链接 `rect`、插图 `bbox` 或**任何其他未选中文字块/字符 bbox** 相交的区域（杜绝密表误擦邻行锁定数字）；先在临时空白页试排 `insert_htmlbox` 校验 `spare_height >= 0`、`scale >= 0.55`、`>= 5.0pt`，通过才采样底色回填，否则保留原文并写入 `--overflow-html`；写后重新抽字复核所有 `translatable=0` 锁定数字/件号 100% 存活。
-- **多模态优先与扫描带图表重建**：
-  - 扫描页（`needs_ocr`）、工程图纸与复杂扫描表格**默认优先交给豆包/宿主多模态视觉模型识图并结合 5 套工业词库翻译**（本地 RapidOCR 仍作为纯离线可选备选保留）。
-  - **扫描带图表重建模式（如含几十个商标/冲压标识/产品缩略图的扫描规范表）**：由视觉模型读取并翻译全部文字、合并格结构与修订高亮底纹，并给出每个非文字图形块的归一化坐标（`0..1000`）；调用 `scripts/crop_visuals.py` 从原扫描页无损裁出原始像素小图（自动清除裁切上下边缘误带出的邻行残字并统一留白），原样嵌入重建 HTML 表格再由 Chrome 渲染成 PDF——**绝不用 AI 重画商标或工程符号，全程零 PyTorch/Docling**。
-  - 复杂多栏数字 PDF 支持 `export-babeldoc-glossary` 与 `run-babeldoc`（`pdf2zh_next`）；`parse-docling` 因强依赖 PyTorch 仅保留作纯离线手动兜底。
+- **标配：图文双语重排版（扫描件 PDF、要交付双语版、或原位过密塞不下时默认）**：
+  - 扫描页（`needs_ocr`）、不可原位改字的图纸 PDF，或明确要求输出**中英/多语种双语版**时，**默认优先交给豆包/宿主多模态视觉模型结合 5 套工业词库读取与翻译**（本地 RapidOCR 仅作纯离线可选兜底），正文按标题层级、段落、列表与警示框重新排版，并由 `crop_visuals.py` + `render_bilingual_doc.py` 交付精排双语 PDF 与离线 HTML。
+  - **三类原件视觉块无损裁切策略（`crop_visuals.py`）**：
+    1. **工程图 / 示意图（`kind: "drawing" | "diagram" | "figure"`）**：自动 ≥ 300 DPI 无损裁切并**默认关闭边缘残字清理**（绝不误删图框附近的尺寸数字与基准符号），原位嵌入正文并配双语图题及 `callouts` 标注对照，**绝不用 AI 重画**。
+    2. **密集数值表（`kind: "dense_table"`）**：公差表、扭矩/性能参数矩阵、扫描数值大表**默认优先保留原表无损裁切图**（≥ 300 DPI、关闭边缘清理、零像素失真），仅在卡片下方配双语表头导读（`headers_guide`）与双语表注（`notes`），从源头杜绝 OCR/视觉识图改错数字；若误将高密度数字表写成纯文字 `table`，`render_bilingual_doc.py` 会自动输出 `dense_table_warnings` 告警。
+    3. **标识 / 商标 / 冲压记号（`kind: "logo" | "stamp" | "icon"`）**：自动开启上下边缘残字清理并统一留白，既可独立成块，也可原样嵌入轻量双语文字表（`table`）单元格（完整覆盖扫描带商标规范表重建）。
+  - `parse-docling` 因强依赖 PyTorch 仅保留作纯离线手动兜底。
 
 ## 四、图片与扫描件翻译（多模态视觉模型优先，本地 OCR 仅作离线/坐标兜底）
 
-1. **首选默认路径（单图、大量图片与扫描 PDF 通用）**：直接由**豆包或宿主多模态视觉模型**结合 5 套工业词库识图翻译，交付「零改动原图 + 精排译文 / 左右双语对照 PDF」；遇到 10–50 张大量图片或多页扫描 PDF 时，按**每批 3–6 张/页分批处理并汇总**，不因图片多就退回本地 RapidOCR 或 PyTorch/Docling。
+1. **首选默认路径（单图、大量图片与扫描 PDF 通用）**：直接由**豆包或宿主多模态视觉模型**结合 5 套工业词库识图翻译，走标配**图文双语重排版**（`crop_visuals.py` + `render_bilingual_doc.py`）交付——正文按标题/段落双语重排，工程图/示意图/标识与密集数值表从原件无损裁切嵌入对应位置（密集数值表优先保原表裁图防数字改错）；遇到 10–50 张大量图片或多页扫描 PDF 时，按**每批 3–6 张/页分批处理并汇总**，不因图片多就退回本地 RapidOCR 或 PyTorch/Docling。
 2. **可选：工程图三件套（`render-three-piece`，仅需像素级气泡坐标或纯离线时使用）**：输出 ① `01_original_untouched`（强验 SHA-256 一致）+ ② `02_annotated_numbered.png`（高对比编号气泡，自动避让锁定尺寸区，`badge_overlaps_locked == 0`）+ ③ `03_bilingual_legend.html/png`；需坐标框时支持视觉模型输出的 `--ocr json --ocr-json` 或本机离线 `RapidOCR`（`∅/Φ/φ` 归一 `Ø`）。
 3. **第二优先：宣传图美化重排（`render-poster`）**：原图 base64 原样嵌入，经 Chrome 模板出 2× 高清 PNG，不篡改主体。
 4. **第三优先：白底纯色区无损原位替字（`render-inplace`）**：
@@ -44,7 +47,11 @@
    - 铭牌紧凑原框为守住 `outside_mask_max_diff == 0` 会自动缩字，较长德/英/西/俄译文在窄框内字号偏小但完整无截断；
    - 部分中文字体下 RapidOCR 可能将全角中点 `N·m` 识别为 `N. m`，关键工程图纸建议默认走三件套或人工复核 OCR 文本。
 
-## 五、美化排版与双语对照（`render_beautify.py`）
+## 五、标配图文双语重排与逐条审查双引擎
 
-- **Chrome / Typst 双引擎**：`--engine chrome` 用 `templates/industrial.html` 出精排 PDF/2× PNG；`--engine typst` 用 `templates/industrial.typ` 秒级编译多页手册（含 TOC 书签与跨页重复表头），无 `typst` 自动回退 `chrome`。模板针对 5 官方 LTR 语种（`zh`/`en`/`de`/`es`/`ru`）优化了比例西里尔/拉丁字体栈、西语重音（`áéíóúñ¿¡`）与德语长复合词折行（`äöüß`、`overflow-wrap: anywhere; hyphens: auto`）。
-- **状态白名单与原文覆盖清单**：严格只放行 `status IN ('done', 'needs_review')`；`failed` 项显示原文并标红 `[QA FAILED]`，绝不输出错误译文，在 `coverage_report.json` 单独记为 `failed_count`（不计入 `translated_rendered`），并强断言 `missing_count == 0`。
+1. **标配图文双语重排版（`render_bilingual_doc.py` + `templates/bilingual_doc.html`）**：
+   - 面向**中英 / 多语种双语版**正式阅读与对外交付：按标题（自动生成目录）、段落、列表、警示框与轻量表重排正文（默认 `stacked` 上下双语竖排，也支持 `side-by-side` 左右双语横排与 `monolingual` 纯译文）；工程图、示意图、标识及密集数值表通过 `assets_manifest.json` 无损 base64 内联嵌入原位（零裂图、离线单文件可看）。
+   - 强门禁：引用缺失 `asset_id` 直接阻断报错；任意块/单元格 `status == "failed"` 一律保原文并红标 `[QA FAILED]`；高密度数字文字表自动触发 `dense_table_warnings` 提醒改用 `dense_table` 原表裁图；无 Chrome 环境可传 `--allow-html-only` 交付完整离线单文件 HTML。
+2. **SQLite 逐条审查对照表 / 百页纯文字手册（`render_beautify.py`）**：
+   - **Chrome / Typst 双引擎**：`--engine chrome` 用 `templates/industrial.html` 出逐条序号/定位对照 PDF；`--engine typst` 用 `templates/industrial.typ` 秒级编译百页纯文字手册（含 TOC 书签与跨页重复表头），无 `typst` 自动回退 `chrome`。两套模板均针对 5 官方 LTR 语种（`zh`/`en`/`de`/`es`/`ru`）优化了西里尔/拉丁字体栈、西语重音（`áéíóúñ¿¡`）与德语长复合词折行（`äöüß`、`overflow-wrap: anywhere; hyphens: auto`）。
+   - **状态白名单与原文覆盖清单**：严格只放行 `status IN ('done', 'needs_review')`；`failed` 项显示原文并标红 `[QA FAILED]`，绝不输出错误译文，在 `coverage_report.json` 单独记为 `failed_count`（不计入 `translated_rendered`），并强断言 `missing_count == 0`。

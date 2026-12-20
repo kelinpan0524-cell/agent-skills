@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Lossless visual-region cropper for scanned PDFs/images with tables containing icons/symbols/photos.
+"""Lossless visual-region cropper for PDFs/images: icons, logos, drawings, diagrams, and dense numeric tables.
 
-Designed for the "Scanned Table + Embedded Visuals Rebuild" workflow:
-  1. Multimodal vision model (e.g. Doubao) reads & translates text/tables and locates non-text
-     icons, logos, stamps, or product photos via normalized 0..1000 bboxes (or pt/px bboxes);
-  2. This script renders each target page at crisp DPI (zero PyTorch/Docling), crops the exact
-     original pixels, automatically removes tiny clipped text fragments touching the top/bottom
-     crop edges (e.g. stray neighboring text lines), tight-trims whitespace with uniform padding,
-     and emits lossless PNGs + an HTML-ready `assets_manifest.json` (with data URIs).
+Designed for the standard "Illustrated Bilingual Rebuild" workflow:
+  1. Multimodal vision model (or PDF layout probe) reads & translates headings/paragraphs and
+     locates non-text visuals (drawings, diagrams, logos/stamps) plus dense numeric tables via
+     normalized 0..1000 bboxes (or norm1/pt/px);
+  2. This script renders each target page at crisp DPI (zero PyTorch/Docling; >=300 DPI by default
+     for drawings/diagrams/dense_table), crops the exact original pixels, and emits lossless PNGs
+     plus an HTML-ready `assets_manifest.json` (with data URIs and pass-through captions/metadata):
+     - Small icons/logos/stamps (`icon`/`logo`/`stamp`): auto-clean tiny stray edge text fragments;
+     - Drawings, diagrams, and dense numeric tables (`drawing`/`diagram`/`figure`/`table`/`dense_table`):
+       disable edge-noise cleanup by default so fine dimension numbers and table borders are never erased.
 """
 from __future__ import annotations
 
@@ -24,6 +27,32 @@ import tempfile
 from typing import Any
 
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+PRESERVE_EDGE_KINDS = frozenset({"drawing", "diagram", "figure", "table", "dense_table", "photo", "chart"})
+HIGH_DPI_KINDS = frozenset({"drawing", "diagram", "table", "dense_table"})
+PASS_THROUGH_META_KEYS = ("caption_src", "caption_tgt", "note_src", "note_tgt", "alt", "max_width")
+
+
+def _normalize_kind(raw: Any) -> str:
+    k = str(raw or "icon").strip().lower().replace("-", "_")
+    return k or "icon"
+
+
+def _resolve_item_options(item: dict[str, Any], *, default_dpi: int, default_pad: int, default_trim: bool) -> tuple[str, int, int, bool]:
+    kind = _normalize_kind(item.get("kind"))
+    if item.get("dpi") is not None:
+        eff_dpi = max(72, int(item["dpi"]))
+    elif kind in HIGH_DPI_KINDS:
+        eff_dpi = max(default_dpi, 300)
+    else:
+        eff_dpi = max(72, int(default_dpi))
+    eff_pad = max(0, int(item["pad"])) if item.get("pad") is not None else (max(default_pad, 8) if kind in PRESERVE_EDGE_KINDS else default_pad)
+    if "trim_edge_noise" in item and item["trim_edge_noise"] is not None:
+        eff_trim = bool(item["trim_edge_noise"])
+    elif not default_trim:
+        eff_trim = False
+    else:
+        eff_trim = kind not in PRESERVE_EDGE_KINDS
+    return kind, eff_dpi, eff_pad, eff_trim
 
 
 def _require_pil():
@@ -174,7 +203,7 @@ def crop_visual_regions(
     out_dir.mkdir(parents=True, exist_ok=True)
     is_pdf = src.suffix.lower() == ".pdf"
 
-    by_page: dict[int, list[dict[str, Any]]] = {}
+    by_page_dpi: dict[tuple[int, int], list[dict[str, Any]]] = {}
     for idx, item in enumerate(specs, start=1):
         if not isinstance(item, dict):
             raise ValueError(f"specs[{idx}] 必须是 JSON 对象")
@@ -182,7 +211,33 @@ def crop_visual_regions(
         if not SAFE_ID_RE.fullmatch(cid):
             raise ValueError(f"非法素材 ID：{cid!r}（仅允许字母/数字/下划线/连字符）")
         pno = int(item.get("page") or 1)
-        by_page.setdefault(pno, []).append({**item, "_id": cid})
+        kind, eff_dpi, eff_pad, eff_trim = _resolve_item_options(
+            item, default_dpi=dpi, default_pad=pad, default_trim=trim_edge_noise
+        )
+        by_page_dpi.setdefault((pno, eff_dpi), []).append(
+            {**item, "_id": cid, "_kind": kind, "_dpi": eff_dpi, "_pad": eff_pad, "_trim": eff_trim}
+        )
+
+    def _emit_crop(cropped_im, item: dict[str, Any], pno: int) -> dict[str, Any]:
+        cid = item["_id"]
+        out_png = out_dir / f"{cid}.png"
+        if out_png.resolve() == src:
+            raise RuntimeError("禁止覆写源文件")
+        buf = io.BytesIO()
+        cropped_im.save(buf, format="PNG", optimize=True)
+        raw_png = buf.getvalue()
+        out_png.write_bytes(raw_png)
+        entry: dict[str, Any] = {
+            "id": cid, "kind": item["_kind"], "page": pno, "dpi": item["_dpi"],
+            "trim_edge_noise": item["_trim"], "path": str(out_png),
+            "width": cropped_im.width, "height": cropped_im.height, "bytes": len(raw_png),
+        }
+        for mk in PASS_THROUGH_META_KEYS:
+            if item.get(mk) is not None and str(item.get(mk)).strip() != "":
+                entry[mk] = item[mk]
+        if embed_data_uri:
+            entry["data_uri"] = "data:image/png;base64," + base64.b64encode(raw_png).decode("ascii")
+        return entry
 
     manifest_items: dict[str, dict[str, Any]] = {}
     if is_pdf:
@@ -191,63 +246,35 @@ def crop_visual_regions(
         except ImportError as exc:
             raise RuntimeError("裁剪 PDF 视觉图块需要 PyMuPDF，请运行 `bash scripts/doctor.sh --setup core-lite`。") from exc
         with pymupdf.open(str(src)) as doc:
-            for pno in sorted(by_page):
+            for (pno, eff_dpi) in sorted(by_page_dpi):
                 if not (1 <= pno <= len(doc)):
                     raise ValueError(f"页码越界：{pno}（共 {len(doc)} 页）")
                 page = doc[pno - 1]
                 pt_w, pt_h = float(page.rect.width), float(page.rect.height)
-                pix = page.get_pixmap(dpi=dpi)
+                pix = page.get_pixmap(dpi=eff_dpi)
                 page_im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
                 pix = None
                 pw, ph = page_im.size
-                for item in by_page[pno]:
+                for item in by_page_dpi[(pno, eff_dpi)]:
                     box = _resolve_pixel_box(
                         item["bbox"], pw, ph, str(item.get("units") or "norm1000"), page_pt_w=pt_w, page_pt_h=pt_h
                     )
                     cropped = _clean_edge_fragments_and_trim(
-                        page_im.crop(box), pad=pad, trim_edge_noise=bool(item.get("trim_edge_noise", trim_edge_noise))
+                        page_im.crop(box), pad=item["_pad"], trim_edge_noise=item["_trim"]
                     )
-                    cid = item["_id"]
-                    out_png = out_dir / f"{cid}.png"
-                    if out_png.resolve() == src:
-                        raise RuntimeError("禁止覆写源文件")
-                    buf = io.BytesIO()
-                    cropped.save(buf, format="PNG", optimize=True)
-                    raw_png = buf.getvalue()
-                    out_png.write_bytes(raw_png)
-                    entry: dict[str, Any] = {
-                        "id": cid, "page": pno, "path": str(out_png),
-                        "width": cropped.width, "height": cropped.height, "bytes": len(raw_png),
-                    }
-                    if embed_data_uri:
-                        entry["data_uri"] = "data:image/png;base64," + base64.b64encode(raw_png).decode("ascii")
-                    manifest_items[cid] = entry
+                    manifest_items[item["_id"]] = _emit_crop(cropped, item, pno)
                 page_im.close()
     else:
         with Image.open(src) as img_in:
             page_im = img_in.convert("RGB")
             pw, ph = page_im.size
-            for pno in sorted(by_page):
-                for item in by_page[pno]:
+            for key in sorted(by_page_dpi):
+                for item in by_page_dpi[key]:
                     box = _resolve_pixel_box(item["bbox"], pw, ph, str(item.get("units") or "norm1000"))
                     cropped = _clean_edge_fragments_and_trim(
-                        page_im.crop(box), pad=pad, trim_edge_noise=bool(item.get("trim_edge_noise", trim_edge_noise))
+                        page_im.crop(box), pad=item["_pad"], trim_edge_noise=item["_trim"]
                     )
-                    cid = item["_id"]
-                    out_png = out_dir / f"{cid}.png"
-                    if out_png.resolve() == src:
-                        raise RuntimeError("禁止覆写源文件")
-                    buf = io.BytesIO()
-                    cropped.save(buf, format="PNG", optimize=True)
-                    raw_png = buf.getvalue()
-                    out_png.write_bytes(raw_png)
-                    entry = {
-                        "id": cid, "page": 1, "path": str(out_png),
-                        "width": cropped.width, "height": cropped.height, "bytes": len(raw_png),
-                    }
-                    if embed_data_uri:
-                        entry["data_uri"] = "data:image/png;base64," + base64.b64encode(raw_png).decode("ascii")
-                    manifest_items[cid] = entry
+                    manifest_items[item["_id"]] = _emit_crop(cropped, item, 1)
 
     result = {"source": src.name, "count": len(manifest_items), "assets": manifest_items}
     manifest_path = out_dir / "assets_manifest.json"
@@ -278,24 +305,37 @@ def _run_self_test() -> int:
 
         res = crop_visual_regions(
             src_png,
-            [{"id": "owl_a", "page": 1, "bbox": [120, 75, 280, 230], "units": "px"}],
+            [
+                {"id": "owl_a", "kind": "icon", "page": 1, "bbox": [120, 75, 280, 230], "units": "px"},
+                {
+                    "id": "tbl_num_1", "kind": "dense_table", "page": 1,
+                    "bbox": [120, 75, 280, 230], "units": "px",
+                    "caption_src": "Table 1", "caption_tgt": "表 1 密集数值表",
+                },
+            ],
             tdir / "assets",
             pad=6,
             trim_edge_noise=True,
         )
-        assert res["count"] == 1
+        assert res["count"] == 2
         out_im = Image.open(tdir / "assets" / "owl_a.png").convert("L")
-        # 边缘残字已被清除：输出高度应紧贴主体图标（~105+12=117px），显著小于含残字高度（155px）
+        # icon 边缘残字已被清除：输出高度应紧贴主体图标（~105+12=117px），显著小于含残字高度（155px）
         assert out_im.height < 130, f"edge noise not cleaned: height={out_im.height}"
         assert out_im.width >= 100
+        # dense_table 默认关闭边缘清理：底部细小数字块必须完整保留（高度 ~140+16=156px）
+        out_tbl = Image.open(tdir / "assets" / "tbl_num_1.png").convert("L")
+        assert out_tbl.height >= 145, f"dense_table edge digits unexpectedly trimmed: height={out_tbl.height}"
         man = json.loads((tdir / "assets" / "assets_manifest.json").read_text(encoding="utf-8"))
         assert man["assets"]["owl_a"]["data_uri"].startswith("data:image/png;base64,")
-    print("OK crop_visuals self-test passed (lossless crop + edge-noise cleanup verified)")
+        assert man["assets"]["tbl_num_1"]["kind"] == "dense_table"
+        assert man["assets"]["tbl_num_1"]["trim_edge_noise"] is False
+        assert man["assets"]["tbl_num_1"]["caption_tgt"] == "表 1 密集数值表"
+    print("OK crop_visuals self-test passed (icon cleanup + dense_table edge preservation verified)")
     return 0
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="扫描 PDF/图片内嵌图标与照片无损裁切器（含边缘残字自动清除）")
+    ap = argparse.ArgumentParser(description="PDF/图片无损视觉裁切器（工程图、示意图、密集数值表与标识通用）")
     ap.add_argument("source", nargs="?", help="源 PDF 或图片路径")
     ap.add_argument("--spec", help="裁切规格 JSON 文件路径（数组或 {items:[...]}）")
     ap.add_argument("--out-dir", help="输出目录（生成 *.png 与 assets_manifest.json）")

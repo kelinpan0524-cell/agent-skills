@@ -19,9 +19,9 @@ import zipfile
 from pathlib import Path
 
 VERSIONS = {
-    "build_version": "1.1.2",
+    "build_version": "1.2.0",
     "glossary_version": "1.0.0",
-    "template_version": "1.0.0",
+    "template_version": "1.1.0",
     "manifest_schema_version": 1,
 }
 
@@ -201,15 +201,18 @@ def inspect_pdf(path: Path, env: dict) -> dict:
             pages = len(doc)
             sample_n = min(pages, 10)
             text_pages = sum(1 for i in range(sample_n) if len(doc[i].get_text("text").strip()) > 30)
+            image_pages = sum(1 for i in range(sample_n) if len(doc[i].get_images()) > 0)
             has_links = any(len(doc[i].get_links()) > 0 for i in range(sample_n))
             doc.close()
-            info.update({"pages": pages, "sampled_text_pages": f"{text_pages}/{sample_n}", "has_links": has_links})
+            info.update({"pages": pages, "sampled_text_pages": f"{text_pages}/{sample_n}", "sampled_image_pages": f"{image_pages}/{sample_n}", "has_links": has_links})
             if text_pages == 0:
-                info["recommended"] = "疑似扫描件或轮廓图纸 PDF：默认优先逐批转图交豆包/宿主多模态视觉模型（每批 3-6 页，结合 5 套工业词库）直接识图翻译并美化/双语排版（不强行原位盖白框，无需本地 OCR/Docling）"
+                info["recommended"] = "扫描件/图纸 PDF（不可原位改字）：默认走标配图文双语重排版（多模态每批 3-6 页识图翻译正文按标题/段落重排，工程图/示意图/标识与密集数值表用 crop_visuals.py 原件无损裁切嵌入，密集数值表优先保原表裁图防数字改错）"
             elif pages > 30:
-                info["recommended"] = "大页数数字 PDF：建议风险抽样试翻 3 页（正文/密表/图文各 1 页）再整本翻，只切任务不拆原件"
+                info["recommended"] = "大页数电子版 PDF：默认优先原件格式直翻（建议先风险抽样试翻 3 页确认词表，再副本试排/BabelDOC 原位直翻）；若要交付双语版或原位过密，改走标配图文双语重排版（密集数值表保原表裁图）"
+            elif image_pages > 0:
+                info["recommended"] = "可编辑电子版图文 PDF：默认优先原件格式直翻（BabelDOC / PyMuPDF 副本试排保原版面与插图）；若要交付双语版或原位过密塞不下，改走标配图文双语重排版（工程图/示意图/密集数值表无损裁切嵌入）"
             else:
-                info["recommended"] = "数字排版 PDF：本机可用 BabelDOC / PyMuPDF 副本试排原样直翻，或走美化双语重排"
+                info["recommended"] = "可编辑电子版文字 PDF：默认优先原件格式直翻（BabelDOC / PyMuPDF 副本试排保原版面）；如需双语版，改走标配图文双语重排版"
             return info
         except Exception as exc:
             info["error"] = str(exc)
@@ -226,7 +229,7 @@ def inspect_image(path: Path, env: dict) -> dict:
                 info["size_px"] = list(im.size)
         except Exception:
             pass
-    info["recommended"] = "默认优先直接交豆包/宿主多模态视觉模型结合 5 套工业词库识图翻译（大量图片按每批 3-6 张分批处理、汇总双语/精排报告）；仅纯离线或确需像素级坐标气泡/无损 PNG 原位替字时再调用本机 RapidOCR 三件套"
+    info["recommended"] = "默认优先交豆包/宿主多模态视觉模型结合 5 套工业词库识图翻译，交付标配图文双语重排版（正文按标题/段落重排，工程图/示意图/标识与密集数值表无损裁切原位嵌入防数字改错；大量图片每批 3-6 张分批汇总）；仅纯离线或确需像素级气泡/无损 PNG 原位替字时再调用 RapidOCR 三件套"
     if env["unlocked"]["L2_ocr_rapidocr"]:
         info["offline_ocr_fallback"] = "本机 RapidOCR 已就绪（仅作纯离线或像素级气泡/无损 PNG 原位替字可选兜底）"
     return info
