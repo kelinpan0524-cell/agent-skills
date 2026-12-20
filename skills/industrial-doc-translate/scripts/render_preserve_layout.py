@@ -217,7 +217,7 @@ def render_preserve_layout(
     src_lang = str(spec.get("source_lang") or "auto").upper()
     tgt_lang = str(spec.get("target_lang") or "zh")
 
-    for p_cfg in pages_spec:
+    for p_idx, p_cfg in enumerate(pages_spec, 1):
         pno = int(p_cfg.get("page") or 1)
         pa = page_assets[pno]
         pw, ph, pt_w, pt_h = pa["w"], pa["h"], pa["pt_w"], pa["pt_h"]
@@ -272,7 +272,9 @@ def render_preserve_layout(
                 continue
 
             role = str(tr.get("role") or "body").strip().lower()
-            bg_clean, bg_css, bg_std = _sample_border_bg(pa["im"], nb, max_std=max_bg_std, inside=(role == "table_header"))
+            bg_clean, bg_css, bg_std = _sample_border_bg(
+                pa["im"], nb, max_std=max_bg_std, inside=(role in ("table_header", "table_cell", "caption"))
+            )
             if tr.get("highlight"):
                 bg_css = "#fef08a"
                 bg_clean = True
@@ -337,22 +339,30 @@ def render_preserve_layout(
             f"<div><span class='mode-pill'>{mode_lbl}</span> "
             f"<span>{html.escape(src_lang)} → {html.escape(tgt_lang.upper())}</span></div></div>"
         )
-        sheet_cls = "page-sheet" if guide_html else "page-sheet no-guide"
-        pages_html.append(f"<section class='{sheet_cls}'>{bar}{body_layout}</section>")
+        is_compact = (mode != "spread") and bool(guide_html) and (not prot_cards) and (not page_fallbacks)
+        is_last = (p_idx == len(pages_spec))
+        sheet_cls = "page-sheet no-guide" if not guide_html else ("page-sheet compact-guide" if is_compact else "page-sheet")
+        if is_last:
+            sheet_cls += " last-sheet"
+        footer_slot = "{{COVERAGE_FOOTER_HTML}}" if is_last else ""
+        pages_html.append(f"<section class='{sheet_cls}'>{bar}{body_layout}{footer_slot}</section>")
 
+    cov_footer_html = (
+        "<footer class='coverage-footer'>"
+        f"<span><strong>模式：</strong>原版式保护（{html.escape(mode)}）</span>"
+        f"<span><strong>页数：</strong>{stats['pages_rendered']}</span>"
+        f"<span><strong>正文原位替换：</strong>{stats['inplace_applied']} 处</span>"
+        f"<span><strong>原图保护区（零改动）：</strong>{stats['protected_regions_verified']} 处（overlaps=0）</span>"
+        f"<span><strong>外置补充：</strong>{stats['fallback_to_notes']} 处</span>"
+        f"<span><strong>QA 拦截：</strong>{stats['failed_count']}</span>"
+        "</footer>"
+    )
     tpl = (SKILL_DIR / "templates" / "preserve_layout.html").read_text(encoding="utf-8")
     for k, v in {
         "{{HTML_LANG}}": html.escape(tgt_lang), "{{THEME}}": html.escape(theme), "{{MODE}}": html.escape(mode),
         "{{PAGE_SIZE}}": "A4 landscape" if mode == "spread" else "A4 portrait",
-        "{{TITLE}}": html.escape(doc_title), "{{PAGES_HTML}}": "".join(pages_html),
-        "{{COVERAGE_SUMMARY}}": (
-            f"<span><strong>模式：</strong>原版式保护（{html.escape(mode)}）</span>"
-            f"<span><strong>页数：</strong>{stats['pages_rendered']}</span>"
-            f"<span><strong>正文原位替换：</strong>{stats['inplace_applied']} 处</span>"
-            f"<span><strong>原图保护区（零改动）：</strong>{stats['protected_regions_verified']} 处（overlaps=0）</span>"
-            f"<span><strong>外置补充：</strong>{stats['fallback_to_notes']} 处</span>"
-            f"<span><strong>QA 拦截：</strong>{stats['failed_count']}</span>"
-        ),
+        "{{TITLE}}": html.escape(doc_title),
+        "{{PAGES_HTML}}": "".join(pages_html).replace("{{COVERAGE_FOOTER_HTML}}", cov_footer_html),
     }.items():
         tpl = tpl.replace(k, v)
     rb._atomic_write_text(html_out, tpl)

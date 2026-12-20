@@ -219,7 +219,7 @@ def build_comparison_board(
       .cmp-meta {{ padding: 5px 14px; font-size: 12px; color: #334155; background: #f8fafc; border-top: 1px solid #e2e8f0; border-bottom: 1px solid #e2e8f0; }}
       .cmp-pros {{ margin: 7px 14px; padding-left: 16px; font-size: 11.8px; color: #475569; line-height: 1.45; }}
       .cmp-shot {{ padding: 10px 12px 12px; background: #f8fafc; border-top: 1px solid #e2e8f0; text-align: center; }}
-      .cmp-shot img {{ display: block; margin: 0 auto; max-width: 100%; max-height: 495px; width: auto; height: auto; border: 1px solid #cbd5e1; border-radius: 3px; cursor: zoom-in; background: #fff; }}
+      .cmp-shot img {{ display: block; margin: 0 auto; max-width: 100%; max-height: 575px; width: auto; height: auto; border: 1px solid #cbd5e1; border-radius: 3px; cursor: zoom-in; background: #fff; }}
       #modal {{ display: none; position: fixed; inset: 0; background: rgba(15,23,42,0.86); z-index: 99; padding: 24px; overflow: auto; text-align: center; }}
       #modal img {{ max-width: 94%; max-height: 92vh; border: 2px solid #fff; border-radius: 4px; }}
       #modal .m-cap {{ color: #fff; font-size: 14px; margin-bottom: 10px; font-weight: 700; }}
@@ -248,7 +248,7 @@ def build_comparison_board(
         if chrome:
             png_ok, _ = rb._run_cmd_atomic(
                 lambda tp: [chrome, "--headless=new", "--disable-gpu", "--no-sandbox", "--hide-scrollbars",
-                            "--force-device-scale-factor=1.25", "--window-size=1520,1860", "--virtual-time-budget=2500",
+                            "--force-device-scale-factor=1.25", "--window-size=1520,2020", "--virtual-time-budget=2500",
                             f"--screenshot={tp}", out_html.resolve().as_uri()],
                 out_png, timeout=60,
             )
@@ -316,7 +316,7 @@ def build_builtin_demo(out_dir: Path) -> dict[str, Any]:
                     {"id": "t1_c1", "bbox": [62, 317, 345, 333], "src": "Form E (erhaben / raised)", "tgt": "E 型（凸起式）", "role": "caption", "align": "left", "font_pt": 9.2},
                     {"id": "t1_c2", "bbox": [375, 317, 635, 333], "src": "Form V (vertieft / sunk)", "tgt": "V 型（沉孔式）", "role": "caption", "align": "center", "font_pt": 9.2},
                     {"id": "t1_c3", "bbox": [690, 317, 938, 333], "src": "Form D (ISO 6411-A)", "tgt": "D 型（ISO 6411-A）", "role": "caption", "align": "right", "font_pt": 9.2},
-                    {"id": "t1_ft", "bbox": [62, 495, 485, 511], "src": "X = Aufnahme für Kontrolle...", "tgt": "X = 检验与初加工定位基准", "role": "caption", "font_pt": 8.6},
+                    {"id": "t1_ft", "bbox": [60, 491, 490, 513], "src": "X = Aufnahme für Kontrolle...", "tgt": "X = 检验与初加工定位基准", "role": "caption", "font_pt": 9.2},
                     {"id": "sec22", "bbox": [48, 537, 485, 560], "src": "2.2 Maße", "tgt": "2.2 尺寸规格 — 表 2", "role": "heading", "font_pt": 10.0},
                     # 表 2 纯文字表头格（对应 colgroup 24% / 16% / 24% / 9% / 27%，总宽 900px 从 x=50..950）
                     {"id": "th_d", "bbox": [52, 567, 264, 588], "src": "Nennmaß D / Nominal D", "tgt": "公称直径 D (mm)", "role": "table_header", "font_pt": 8.4},
