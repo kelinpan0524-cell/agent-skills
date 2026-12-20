@@ -60,37 +60,38 @@ def _boxes_overlap(a: tuple[float, float, float, float], b: tuple[float, float, 
     return not (a[2] <= b[0] or a[0] >= b[2] or a[3] <= b[1] or a[1] >= b[3])
 
 
-def _sample_border_bg(page_im, norm_box: tuple[float, float, float, float], max_std: float = 28.0) -> tuple[bool, str, float]:
-    """Sample ring pixels around bbox; return (is_clean, css_rgb, max_channel_std)."""
+def _sample_border_bg(page_im, norm_box: tuple[float, float, float, float], max_std: float = 28.0, *, inside: bool = False) -> tuple[bool, str, float]:
+    """Sample background color: outer ring for body text; dominant light-bg pixels inside cell for table headers."""
     if page_im is None:
         return True, "rgb(255, 255, 255)", 0.0
     pw, ph = page_im.size
-    x0 = max(0, int(round(norm_box[0] * pw)))
-    y0 = max(0, int(round(norm_box[1] * ph)))
-    x1 = min(pw - 1, int(round(norm_box[2] * pw)))
-    y1 = min(ph - 1, int(round(norm_box[3] * ph)))
-    px = page_im.load()
-    samples: list[tuple[int, int, int]] = []
-    step_x = max(1, (x1 - x0) // 40)
-    step_y = max(1, (y1 - y0) // 24)
+    x0, y0 = max(0, int(round(norm_box[0] * pw))), max(0, int(round(norm_box[1] * ph)))
+    x1, y1 = min(pw - 1, int(round(norm_box[2] * pw))), min(ph - 1, int(round(norm_box[3] * ph)))
+    px, samples = page_im.load(), []
+    if inside and (x1 - x0) >= 8 and (y1 - y0) >= 8:
+        sx, sy = max(1, (x1 - x0) // 24), max(1, (y1 - y0) // 10)
+        for yy in range(y0 + 2, y1 - 1, sy):
+            for xx in range(x0 + 2, x1 - 1, sx):
+                samples.append(px[xx, yy][:3])
+        if len(samples) >= 12:
+            # 表头格内包含文字笔画与细框线：按亮度排序取前 55% 主导纸底像素，精准采样浅灰/白表头底色
+            by_lum = sorted(samples, key=lambda c: c[0] * 3 + c[1] * 6 + c[2])
+            bg_pool = by_lum[int(len(by_lum) * 0.45):]
+            med = tuple(int(round(statistics.median(c[i] for c in bg_pool))) for i in range(3))
+            std = max(statistics.pstdev(c[i] for c in bg_pool) for i in range(3))
+            return (std <= max_std), f"rgb({med[0]}, {med[1]}, {med[2]})", round(float(std), 2)
+    step_x, step_y = max(1, (x1 - x0) // 40), max(1, (y1 - y0) // 24)
+    top_y, bot_y, lft_x, rgt_x = max(0, y0 - 2), min(ph - 1, y1 + 2), max(0, x0 - 2), min(pw - 1, x1 + 2)
     for xx in range(x0, x1 + 1, step_x):
-        for yy in (max(0, y0 - 2), min(ph - 1, y1 + 2)):
-            samples.append(px[xx, yy][:3])
+        samples.append(px[xx, top_y][:3]); samples.append(px[xx, bot_y][:3])
     for yy in range(y0, y1 + 1, step_y):
-        for xx in (max(0, x0 - 2), min(pw - 1, x1 + 2)):
-            samples.append(px[xx, yy][:3])
+        samples.append(px[lft_x, yy][:3]); samples.append(px[rgt_x, yy][:3])
     if len(samples) < 8:
         return True, "rgb(255, 255, 255)", 0.0
-    rs = [c[0] for c in samples]
-    gs = [c[1] for c in samples]
-    bs = [c[2] for c in samples]
-    # Trim extreme 10% pixels (e.g., thin table border touching a corner) before computing bg & std
     def _trimmed(vals: list[int]) -> list[int]:
-        sv = sorted(vals)
-        k = max(1, len(sv) // 10)
+        sv = sorted(vals); k = max(1, len(sv) // 10)
         return sv[k:-k] if len(sv) > 2 * k + 2 else sv
-
-    tr, tg, tb = _trimmed(rs), _trimmed(gs), _trimmed(bs)
+    tr, tg, tb = _trimmed([c[0] for c in samples]), _trimmed([c[1] for c in samples]), _trimmed([c[2] for c in samples])
     med = (int(round(statistics.median(tr))), int(round(statistics.median(tg))), int(round(statistics.median(tb))))
     std = max(statistics.pstdev(tr), statistics.pstdev(tg), statistics.pstdev(tb))
     return (std <= max_std), f"rgb({med[0]}, {med[1]}, {med[2]})", round(float(std), 2)
@@ -228,7 +229,8 @@ def render_preserve_layout(
             nb = _to_norm_box(pr_item["bbox"], str(pr_item.get("units") or "norm1000"), pw, ph, pt_w, pt_h)
             prot_boxes.append((nb, pr_item))
             stats["protected_regions_verified"] += 1
-            prot_cards.append(_render_protected_card(pr_item, stats))
+            if pr_item.get("headers_guide") or pr_item.get("callouts") or pr_item.get("notes") or mode == "spread":
+                prot_cards.append(_render_protected_card(pr_item, stats))
             if show_protected_frames:
                 lbl = str(pr_item.get("label") or pr_item.get("id") or "保护区").strip()
                 style = f"left:{nb[0]*100:.3f}%;top:{nb[1]*100:.3f}%;width:{(nb[2]-nb[0])*100:.3f}%;height:{(nb[3]-nb[1])*100:.3f}%;"
@@ -269,7 +271,8 @@ def render_preserve_layout(
                 page_fallbacks.append(f"<div class='fb-item'><span class='fb-reason'>[避让保护区外置]</span>{_esc_br(tgt_txt)}</div>")
                 continue
 
-            bg_clean, bg_css, bg_std = _sample_border_bg(pa["im"], nb, max_std=max_bg_std)
+            role = str(tr.get("role") or "body").strip().lower()
+            bg_clean, bg_css, bg_std = _sample_border_bg(pa["im"], nb, max_std=max_bg_std, inside=(role == "table_header"))
             if tr.get("highlight"):
                 bg_css = "#fef08a"
                 bg_clean = True
@@ -282,10 +285,9 @@ def render_preserve_layout(
             # 严控不会把任何文字塞进与保护区重叠的框内
             assert not any(_boxes_overlap(nb, pb) for pb, _ in prot_boxes)
             stats["inplace_applied"] += 1
-            role = str(tr.get("role") or "body").strip().lower()
-            align = str(tr.get("align") or "left").strip().lower()
-            start_pt = float(tr.get("font_pt") or (13.0 if role == "heading" else 10.0))
-            min_pt = float(tr.get("min_pt") or (8.5 if role == "heading" else 7.2))
+            align = str(tr.get("align") or ("center" if role == "table_header" else "left")).strip().lower()
+            start_pt = float(tr.get("font_pt") or (13.0 if role == "heading" else (8.8 if role == "table_header" else 10.0)))
+            min_pt = float(tr.get("min_pt") or (8.5 if role == "heading" else (6.5 if role == "table_header" else 7.2)))
             style = (
                 f"left:{nb[0]*100:.3f}%;top:{nb[1]*100:.3f}%;width:{(nb[2]-nb[0])*100:.3f}%;height:{(nb[3]-nb[1])*100:.3f}%;"
                 f"background:{bg_css};"

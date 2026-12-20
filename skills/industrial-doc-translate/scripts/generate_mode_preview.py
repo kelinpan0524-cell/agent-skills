@@ -103,7 +103,8 @@ def _render_synthetic_scan_source(dst_png: Path) -> Path:
 
       <div class="blk sec-label" style="left:50px;top:762px;width:900px;height:28px;"><span>2.2 Maße — Tabelle 2 (Nennwerte &amp; Toleranzen)</span><span>2.2 Dimensions — Table 2 (Nominal &amp; Tolerances)</span></div>
       <div class="blk" style="left:50px;top:800px;width:900px;height:230px;">
-        <table class="num">
+        <table class="num" style="table-layout:fixed;">
+          <colgroup><col style="width:12%"/><col style="width:12%"/><col style="width:16%"/><col style="width:8%"/><col style="width:8%"/><col style="width:8%"/><col style="width:9%"/><col style="width:27%"/></colgroup>
           <thead>
             <tr><th colspan="2">Nennmaß D / Nominal D (mm)</th><th>Schaftende / End</th><th colspan="3">Form E (mm)</th><th>Form V</th><th>Form D</th></tr>
             <tr><th>≥</th><th>&lt;</th><th>r<sub>max</sub></th><th>d<sub>1</sub><sup>+1</sup></th><th>d<sub>2</sub><sup>+1</sup></th><th>T<sup>+1</sup></th><th>d<sub>1</sub></th><th>Bezeichnung / Designation</th></tr>
@@ -260,22 +261,22 @@ def build_builtin_demo(out_dir: Path) -> dict[str, Any]:
         t = Path(td)
         src_png = _render_synthetic_scan_source(t / "demo_scan_p1.png")
 
-        # 1) 模式 A：原版式保护模式（精确对齐 1000x1414 画布像素：2x 截图即 2000x2828，norm1000 精准映射）
-        pres_spec = t / "preserve_spec.json"
-        pres_spec.write_text(json.dumps({
-            "schema": "preserve_layout_v1", "title": "DEMO-NORM 64 中心孔与定位规范（原版式保护模式）",
+        # 1A) 样式 1（spread 左原图 + 右中文对开）：左页完整原图不动，右页清晰中文 + 完整表头/图注导读
+        spread_spec = t / "spread_spec.json"
+        spread_spec.write_text(json.dumps({
+            "schema": "preserve_layout_v1", "title": "DEMO-NORM 64 中心孔与定位规范（左原图 + 右中文对开）",
             "source_lang": "de/en", "target_lang": "zh",
             "pages": [{
                 "page": 1,
                 "text_regions": [
-                    {"id": "h_l", "bbox": [48, 86, 485, 111], "src": "Zentrierbohrung & Aufnahme", "tgt": "中心孔与定位基准", "role": "heading", "font_pt": 12.5},
-                    {"id": "s11_h", "bbox": [48, 119, 485, 138], "src": "1.1 Geltungsbereich", "tgt": "1.1 适用范围", "role": "heading", "font_pt": 9.8},
-                    {"id": "s11_p", "bbox": [48, 139, 485, 194], "src": "Diese Demo-Werknorm...", "tgt": "本演示企业标准适用于轴类及轴承销类零件（凡技术图纸引用本标准时均须执行）。", "highlight": True, "font_pt": 8.6},
-                    {"id": "s12_h", "bbox": [48, 202, 485, 221], "src": "1.2 Zweck", "tgt": "1.2 目的", "role": "heading", "font_pt": 9.8},
-                    {"id": "s12_p", "bbox": [48, 222, 485, 272], "src": "Festlegung der zulässigen...", "tgt": "规定允许采用的中心孔形式，以及初加工和检验用的最大加工与基准参数。", "font_pt": 8.6},
-                    {"id": "sec21", "bbox": [48, 284, 485, 306], "src": "2.1 Form / Ausführung — Tabelle 1", "tgt": "2.1 结构形式 — 表 1（原图完整保留）", "role": "heading", "font_pt": 9.4},
-                    {"id": "sec22", "bbox": [48, 537, 485, 560], "src": "2.2 Maße — Tabelle 2", "tgt": "2.2 尺寸规格 — 表 2（原表完整保留）", "role": "heading", "font_pt": 9.4},
-                    {"id": "sec3", "bbox": [48, 749, 485, 795], "src": "3 Kennzeichnung...", "tgt": "3 标识标注：简化画法按 DIN ISO 6411 标准执行。", "font_pt": 8.8},
+                    {"id": "h_l", "bbox": [48, 86, 485, 111], "src": "Zentrierbohrung & Aufnahme", "tgt": "中心孔与定位基准", "role": "heading"},
+                    {"id": "s11_h", "bbox": [48, 119, 485, 138], "src": "1.1 Geltungsbereich", "tgt": "1.1 适用范围", "role": "heading"},
+                    {"id": "s11_p", "bbox": [48, 139, 485, 194], "src": "Diese Demo-Werknorm...", "tgt": "本演示企业标准适用于轴类及轴承销类零件（凡技术图纸引用本标准时均须执行）。", "highlight": True},
+                    {"id": "s12_h", "bbox": [48, 202, 485, 221], "src": "1.2 Zweck", "tgt": "1.2 目的", "role": "heading"},
+                    {"id": "s12_p", "bbox": [48, 222, 485, 272], "src": "Festlegung der zulässigen...", "tgt": "规定允许采用的中心孔形式，以及初加工和检验用的最大加工与基准参数。"},
+                    {"id": "sec21", "bbox": [48, 284, 485, 306], "src": "2.1 Form", "tgt": "2.1 结构形式 — 表 1", "role": "heading"},
+                    {"id": "sec22", "bbox": [48, 537, 485, 560], "src": "2.2 Maße", "tgt": "2.2 尺寸规格 — 表 2", "role": "heading"},
+                    {"id": "sec3", "bbox": [48, 749, 485, 795], "src": "3 Kennzeichnung...", "tgt": "3 标识标注：简化画法按 DIN ISO 6411 标准执行。"},
                 ],
                 "protected_regions": [
                     {"id": "fig_t1", "kind": "drawing", "bbox": [48, 309, 952, 518], "label": "表 1",
@@ -295,8 +296,48 @@ def build_builtin_demo(out_dir: Path) -> dict[str, Any]:
                 ],
             }],
         }, ensure_ascii=False), encoding="utf-8")
+        spread_res = rpl.render_preserve_layout(src_png, spread_spec, t / "out_spread.pdf", mode="spread", theme="slate")
+
+        # 1B) 样式 2（精细原版式保护）：正文 + 表 1 栏标题/图注 + 表 2 纯文字表头格全部原位换中文；仅锁死工程线条图与数值数据行，无需底下一大块解释区！
+        pres_spec = t / "preserve_spec.json"
+        pres_spec.write_text(json.dumps({
+            "schema": "preserve_layout_v1", "title": "DEMO-NORM 64 中心孔与定位规范（精细原版式保护）",
+            "source_lang": "de/en", "target_lang": "zh",
+            "pages": [{
+                "page": 1,
+                "text_regions": [
+                    {"id": "h_l", "bbox": [48, 86, 485, 111], "src": "Zentrierbohrung & Aufnahme", "tgt": "中心孔与定位基准", "role": "heading", "font_pt": 13.5},
+                    {"id": "s11_h", "bbox": [48, 119, 485, 138], "src": "1.1 Geltungsbereich", "tgt": "1.1 适用范围", "role": "heading", "font_pt": 10.5},
+                    {"id": "s11_p", "bbox": [48, 139, 485, 194], "src": "Diese Demo-Werknorm...", "tgt": "本演示企业标准适用于轴类及轴承销类零件（凡技术图纸引用本标准时均须执行）。", "highlight": True, "font_pt": 9.2},
+                    {"id": "s12_h", "bbox": [48, 202, 485, 221], "src": "1.2 Zweck", "tgt": "1.2 目的", "role": "heading", "font_pt": 10.5},
+                    {"id": "s12_p", "bbox": [48, 222, 485, 272], "src": "Festlegung der zulässigen...", "tgt": "规定允许采用的中心孔形式，以及初加工和检验用的最大加工与基准参数。", "font_pt": 9.2},
+                    {"id": "sec21", "bbox": [48, 284, 485, 306], "src": "2.1 Form", "tgt": "2.1 结构形式 — 表 1", "role": "heading", "font_pt": 10.0},
+                    # 表 1 顶上纯文字栏标题与图底注释直接原位翻中文！
+                    {"id": "t1_c1", "bbox": [62, 317, 345, 333], "src": "Form E (erhaben / raised)", "tgt": "E 型（凸起式）", "role": "caption", "align": "left", "font_pt": 9.2},
+                    {"id": "t1_c2", "bbox": [375, 317, 635, 333], "src": "Form V (vertieft / sunk)", "tgt": "V 型（沉孔式）", "role": "caption", "align": "center", "font_pt": 9.2},
+                    {"id": "t1_c3", "bbox": [690, 317, 938, 333], "src": "Form D (ISO 6411-A)", "tgt": "D 型（ISO 6411-A）", "role": "caption", "align": "right", "font_pt": 9.2},
+                    {"id": "t1_ft", "bbox": [62, 495, 485, 511], "src": "X = Aufnahme für Kontrolle...", "tgt": "X = 检验与初加工定位基准", "role": "caption", "font_pt": 8.6},
+                    {"id": "sec22", "bbox": [48, 537, 485, 560], "src": "2.2 Maße", "tgt": "2.2 尺寸规格 — 表 2", "role": "heading", "font_pt": 10.0},
+                    # 表 2 纯文字表头格（对应 colgroup 24% / 16% / 24% / 9% / 27%，总宽 900px 从 x=50..950）
+                    {"id": "th_d", "bbox": [52, 567, 264, 588], "src": "Nennmaß D / Nominal D", "tgt": "公称直径 D (mm)", "role": "table_header", "font_pt": 8.4},
+                    {"id": "th_end", "bbox": [268, 567, 408, 588], "src": "Schaftende / End", "tgt": "轴端", "role": "table_header", "font_pt": 8.4},
+                    {"id": "th_fe", "bbox": [412, 567, 624, 588], "src": "Form E (mm)", "tgt": "E 型 (mm)", "role": "table_header", "font_pt": 8.4},
+                    {"id": "th_fv", "bbox": [628, 567, 705, 588], "src": "Form V", "tgt": "V 型", "role": "table_header", "font_pt": 8.4},
+                    {"id": "th_fd", "bbox": [709, 567, 948, 588], "src": "Form D", "tgt": "D 型", "role": "table_header", "font_pt": 8.4},
+                    {"id": "th_des", "bbox": [709, 591, 948, 612], "src": "Bezeichnung / Designation", "tgt": "规格代号", "role": "table_header", "font_pt": 8.4},
+                    {"id": "sec3", "bbox": [48, 749, 485, 795], "src": "3 Kennzeichnung...", "tgt": "3 标识标注：简化画法按 DIN ISO 6411 标准执行。", "font_pt": 9.4},
+                ],
+                "protected_regions": [
+                    # 仅锁死三幅工程线条剖面图（不锁上面栏标题和下面图注）与表 2 纯数值行（不锁表头）！
+                    {"id": "fig_lines", "kind": "drawing", "bbox": [58, 339, 942, 490], "label": "工程线条"},
+                    {"id": "tbl_nums", "kind": "dense_table", "bbox": [50, 614, 950, 728], "label": "数值数据区"},
+                ],
+                "page_notes": [
+                    {"tgt": "图内压线词汇极简补充：Bezug = 定位基准（其余表头、图注与正文均已直接原位替换为中文，数值区像素零改动）。"},
+                ],
+            }],
+        }, ensure_ascii=False), encoding="utf-8")
         pres_res = rpl.render_preserve_layout(src_png, pres_spec, t / "out_preserve.pdf", mode="inline-footer", theme="slate")
-        spread_res = rpl.render_preserve_layout(src_png, pres_spec, t / "out_spread.pdf", mode="spread", theme="slate")
 
         # 2) 模式 B & C：无损裁图（精准框住表 1 与表 2，零切到邻块）+ 图文双语 & 纯中文重排
         cv.crop_visual_regions(src_png, [
@@ -344,10 +385,10 @@ def build_builtin_demo(out_dir: Path) -> dict[str, Any]:
                  "accuracy": "★★★★★", "speed": "★★★★★", "efficiency": "★★★★★", "layout_fidelity": "★★★★★",
                  "best_for": "大批量扫描件（如几百份标准）、底色发灰/歪斜件、严格一页对一页速查",
                  "pros": ["左页完整原件像素一刀不动，零贴膏药、零遮挡、零数字风险", "无需精调每个原位框坐标，批量流水线速度与稳定性最高"]},
-                {"badge": "样式 2 · 单页最像原件", "name": "原版式保护模式（页内直替 + 页底导读）", "accent": "card-preserve", "image": pres_res["preview_png"],
+                {"badge": "样式 2 · 单页最像原件", "name": "原版式保护模式（表头图注原位直译 + 仅锁数值区）", "accent": "card-preserve", "image": pres_res["preview_png"],
                  "accuracy": "★★★★★", "speed": "★★★★☆", "efficiency": "★★★★☆", "layout_fidelity": "★★★★★",
-                 "best_for": "白底干净的扫描规范，想保留单页竖排原版观感与页码",
-                 "pros": ["白底正文原位换矢量中文（保留修订黄底高亮），页码与原件一致", "工程图/数值表整块像素零改动，页底紧跟表头中文导读"]},
+                 "best_for": "白底干净扫描规范，想一眼在原位看懂表头图注、几乎不挂页底解释",
+                 "pros": ["正文、图表栏标题、图注与纯文字表头直接原位换矢量中文", "仅锁死数值行与工程线条区像素不动，极少压线词才页底简注"]},
                 {"badge": "样式 3 · 精读双语校对", "name": "图文双语重排版（上下双语）", "accent": "card-bilingual", "image": bi_res["preview_png"],
                  "accuracy": "★★★★★", "speed": "★★★☆☆", "efficiency": "★★★☆☆", "layout_fidelity": "★★★☆☆",
                  "best_for": "研发/质量精读、中英逐段严审、发给客户或长期归档",

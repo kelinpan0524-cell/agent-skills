@@ -67,7 +67,7 @@ bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/probe.py" <输入文
    - **电子件第一默认：原件格式直翻**（Word、Excel 与可编辑电子版 PDF 只要能原位翻，一律优先保原版面/样式/公式直接翻译）。
    - **扫描件 / 图片 / 双语版（4 种样式供用户预览后自选，均守住“工程图与密集数值表保留原图，绝不靠 OCR 改错数字”，且须明确提醒精确度、速度与效率差异）**：
      - **样式 1 · 左原图 + 右中文对开**（`render_preserve_layout.py --mode spread`）：**精确度★★★★★ / 速度与大批量效率最高★★★★★**，左页完整原件零改动、右页干净中文对照与表头导读，最适合几十~几百份大批量或发灰歪斜扫描件。
-     - **样式 2 · 原版式保护模式**（`render_preserve_layout.py --mode inline-footer`）：**单页最像原件★★★★★ / 速度★★★★☆**，白底正文原位换矢量中文（保修订黄底），图表整块像素不动，页底附中文表头导读。
+     - **样式 2 · 原版式保护模式**（`render_preserve_layout.py --mode inline-footer`）：**单页最像原件★★★★★ / 速度★★★★☆**，正文、图表纯文字表头与图注均原位换矢量中文（保修订黄底与表头底色），仅锁死数值行与工程线条区像素不动，极少压线词才页底简注。
      - **样式 3 · 图文双语重排版**（`crop_visuals.py` + `render_bilingual_doc.py --layout stacked`）：**精读校对最佳★★★★★ / 速度★★★☆☆**，正文清爽上下双语重排，图表与密集数值表无损裁切嵌入。
      - **样式 4 · 图文纯中文重排版**（`render_bilingual_doc.py --layout monolingual`）：**扫读最快★★★★★ / 页数近原件**，正文留纯中文、图表保原图无损裁切 + 表头中文导读。
    - **开工前先看预览**：遇到扫描件或大批量任务，先展示 `$SKILL_DIR/examples/mode_comparison_preview.png`（或抽客户文件第 1 页用 `generate_mode_preview.py` 现出对比图）再拍板。

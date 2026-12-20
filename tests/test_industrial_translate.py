@@ -1005,7 +1005,10 @@ def _test_preserve_layout_and_preview(t: Path, env: dict) -> None:
         dr.rectangle([(40, 40), (760, 120)], fill=(246, 246, 244))
         for xx in range(40, 760, 6):
             dr.line([(xx, 200), (xx, 300)], fill=(20, 20, 20) if (xx // 6) % 2 == 0 else (240, 240, 240), width=3)
-        dr.rectangle([(40, 500), (760, 860)], outline=(15, 23, 42), width=3, fill=(255, 255, 255))
+        # 浅灰带黑框的表头单元格（y=440..490）+ 底下受保护数值数据行（y=495..865）
+        dr.rectangle([(40, 440), (760, 490)], outline=(15, 23, 42), width=2, fill=(241, 245, 249))
+        dr.text((80, 458), "Torque Header (N m)", fill=(15, 23, 42))
+        dr.rectangle([(40, 495), (760, 865)], outline=(15, 23, 42), width=3, fill=(255, 255, 255))
         im.save(src_img)
     else:
         import base64 as _b64
@@ -1018,6 +1021,7 @@ def _test_preserve_layout_and_preview(t: Path, env: dict) -> None:
             "page": 1,
             "text_regions": [
                 {"id": "clean_h", "bbox": [50, 45, 920, 115], "src": "1. Scope", "tgt": "1. 适用范围", "role": "heading"},
+                {"id": "tbl_hdr", "bbox": [52, 442, 948, 488], "src": "Torque Header", "tgt": "拧紧扭矩表头", "role": "table_header"},
                 {"id": "noisy_p", "bbox": [60, 210, 900, 290], "src": "Noisy stripe text", "tgt": "杂乱底纹上的字"},
                 {"id": "overlap_tbl", "bbox": [100, 540, 400, 620], "src": "Inside Table", "tgt": "误覆盖表格"},
                 {"id": "failed_p", "bbox": [50, 130, 900, 180], "src": "Unsafe item", "tgt": "BAD_TRANSLATION", "status": "failed"},
@@ -1035,8 +1039,8 @@ def _test_preserve_layout_and_preview(t: Path, env: dict) -> None:
     assert cov["protected_regions_verified"] == 1 and cov["protected_overlaps"] == 0 and cov["failed_count"] == 1
     assert "避让保护区外置" in html_txt and "[QA FAILED] Unsafe item" in html_txt and "BAD_TRANSLATION" not in html_txt
     if env["python_libs"].get("PIL"):
-        assert cov["inplace_applied"] == 1 and cov["fallback_to_notes"] == 3 and "防贴膏药外置" in html_txt
-        assert "rgb(246, 246, 244)" in html_txt
+        assert cov["inplace_applied"] == 2 and cov["fallback_to_notes"] == 3 and "防贴膏药外置" in html_txt
+        assert "rgb(246, 246, 244)" in html_txt and "rgb(241, 245, 249)" in html_txt and "role-table_header" in html_txt
 
     # spread 对开模式 + 禁止覆写输入
     res_sp = rpl.render_preserve_layout(src_img, spec_p, pt / "out_spread.html", mode="spread")

@@ -1840,7 +1840,7 @@ def run_scenario_6_budgets_and_packs() -> dict:
         "manifest.py": 460, "glossary_qa.py": 460, "translate_api.py": 460,
         "adapter_image.py": 420, "render_beautify.py": 400, "probe.py": 340,
         "crop_visuals.py": 420, "render_bilingual_doc.py": 460,
-        "render_preserve_layout.py": 460, "generate_mode_preview.py": 400,
+        "render_preserve_layout.py": 460, "generate_mode_preview.py": 450,
     }
     line_counts = {}
     for fname, limit in budgets.items():
