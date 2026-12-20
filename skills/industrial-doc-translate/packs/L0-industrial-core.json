@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "pack_id": "L0-industrial-core",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "layer": "L0_core",
   "description": "通用工业基础保护规则：标准号、材料牌号、件号、GD&T 符号、直径符号等价与技术标准防篡改规则（显式 ASCII 边界兼容中文紧邻）。",
   "symbol_equivalents": {
@@ -14,7 +14,7 @@
     {
       "id": "STD_CODE",
       "label": "标准编号",
-      "pattern": "(?<![A-Za-z0-9])(?:ISO|IATF|DIN|EN|GB/T|GB|QC/T|JB/T|ASTM|SAE|JIS|VDA|ASME|ISPM)\\s*[0-9]{2,6}(?:[-.:][0-9A-Za-z]+)*(?![A-Za-z0-9])"
+      "pattern": "(?<![A-Za-z0-9])(?:ISO|IATF|DIN|EN|IEC|GB/T|GB|QC/T|JB/T|ASTM|SAE|JIS|VDA|ASME|ISPM|ZFN|ZF-(?:Norm|NORM))\\s*[0-9]{2,6}(?:[-.:][0-9A-Za-z]+)*(?![A-Za-z0-9])"
     },
     {
       "id": "MATERIAL_GRADE",

@@ -4,7 +4,7 @@
 
 逻辑上保留 4 级覆盖优先级（`本次 --extra-terms 指定 > 企业私有包 > 行业词库包 > L0 工业基础保护`），运行时采用 **预编译 JSON + 纯 Python 首字索引最长覆盖匹配**（零 C 扩展，本机与云电脑通用）：
 
-- `packs/L0-industrial-core.json`：L0 通用工业保护规则——标准号（ISO / IATF / DIN / EN / GB/T / QC/T / ASTM / SAE / JIS / VDA / ASME / ISPM）、材料牌号、螺纹规格、件号、GD&T 符号与 Incoterms 禁译正则（使用明确 ASCII 边界 `(?<![A-Za-z0-9])...(?![A-Za-z0-9])`，稳定保护紧邻中文的 `选用EPDM材料`、`按ISO9227试验`），直径符等价归一（`Ø / ∅ / Φ / φ / ø`），以及兼容有无空格的技术标准防缩窄守卫（禁止把未指定方法的 `ISO 9227` / `ISO9227` 缩成 `NSS`）。
+- `packs/L0-industrial-core.json`：L0 通用工业保护规则——标准号（ISO / IATF / DIN / EN / IEC / GB/T / QC/T / ASTM / SAE / JIS / VDA / ASME / ISPM / ZFN / ZF-Norm）、材料牌号、螺纹规格、件号、GD&T 符号与 Incoterms 禁译正则（使用明确 ASCII 边界 `(?<![A-Za-z0-9])...(?![A-Za-z0-9])`，稳定保护紧邻中文的 `选用EPDM材料`、`按ISO9227试验`），直径符等价归一（`Ø / ∅ / Φ / φ / ø`），以及兼容有无空格的技术标准防缩窄守卫（禁止把未指定方法的 `ISO 9227` / `ISO9227` 缩成 `NSS`）。
 - `packs/auto-chassis-mfg.json`（81 条）：汽车底盘、NVH 减震、转向/悬架与紧固件通用术语。
 - `packs/mfg-process-materials.json`（70 条）：冲压、热锻、冷镦、压铸、硫化、机加工、热处理、表面处理与工业材料。
 - `packs/quality-iatf16949.json`（65 条）：IATF 16949、APQP、PPAP、FMEA、SPC、MSA、8D 与检验放行术语。

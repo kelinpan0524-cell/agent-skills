@@ -18,12 +18,14 @@ DIAMETER_CHARS = "Ø∅Φφø"
 COMP_MAP = {"≥": ">=", "≧": ">=", ">=": ">=", "≤": "<=", "≦": "<=", "<=": "<=", "<": "<", ">": ">", "±": "±", "+/-": "±"}
 UNIT_ALPHA = r"(?:N·m|N\.m|Nm|mm|μm|um|cm|m|kN|N|MPa|GPa|kPa|Pa|HRC|HBW|HV|hrs?|h|kg|g|rpm)(?![A-Za-z])"
 UNIT_PATTERN = rf"(?:°C|℃|°|%|{UNIT_ALPHA})"
-NUM_BODY = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?"
+THOUSANDS_RE = re.compile(r"^[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?$")
+NUM_BODY = r"(?<![\d,])[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?(?![\d,])|(?<![\d,])0,\d+(?![\d,])|(?<![\d,])\d+,\d{1,2}(?![\d,])|\d+(?:\.\d+)?"
+SIMPLE_NUM = r"0,\d+(?![\d,])|\d+,\d{1,2}(?![\d,])|\d+(?:\.\d+)?"
 QUANT_RE = re.compile(
     rf"(?P<comp>>=|<=|≥|≤|≧|≦|±|\+/-|<|>)?"
     rf"(?:\s*(?P<diam>[{DIAMETER_CHARS}]))?\s*"
     rf"(?P<sign>(?<![A-Za-z0-9.])[+\-](?=[ \t]*\d))?[ \t]*(?P<num>{NUM_BODY})"
-    rf"(?:\s*(?:±|\+/-)\s*(?P<tol>\d+(?:\.\d+)?)|\s*[~\-–]\s*(?P<hi_sign>[+\-])?[ \t]*(?P<hi>\d+(?:\.\d+)?))?"
+    rf"(?:\s*(?:±|\+/-)\s*(?P<tol>{SIMPLE_NUM})|\s*[~\-–]\s*(?P<hi_sign>[+\-])?[ \t]*(?P<hi>{SIMPLE_NUM}))?"
     rf"\s*(?P<unit>{UNIT_PATTERN})?"
 )
 INVISIBLE_FILLERS = frozenset("\u034f\u115f\u1160\u17b4\u17b5\u180e\u2800\u3164\uffa0")
@@ -32,11 +34,15 @@ BODY_QUANT_RE = re.compile(
     rf"(?P<comp>>=|<=|≥|≤|≧|≦|±|\+/-|<|>)?"
     rf"(?:\s*(?P<diam>[{DIAMETER_CHARS}]))?\s*"
     rf"(?P<sign>(?<![A-Za-z0-9.])[+\-](?=[ \t]*\d))?[ \t]*(?P<num>{NUM_BODY})"
-    rf"(?:\s*(?:±|\+/-)\s*(?P<tol>\d+(?:\.\d+)?)|\s*[~\-–]\s*(?P<hi_sign>[+\-])?[ \t]*(?P<hi>\d+(?:\.\d+)?))?"
+    rf"(?:\s*(?:±|\+/-)\s*(?P<tol>{SIMPLE_NUM})|\s*[~\-–]\s*(?P<hi_sign>[+\-])?[ \t]*(?P<hi>{SIMPLE_NUM}))?"
     rf"\s*(?:{UNIT_PATTERN}|{UNIT_BODY_EXTRA}(?![A-Za-z\u0400-\u04ff]))(?:\s*/\s*(?:{UNIT_ALPHA}|{UNIT_BODY_EXTRA}(?![A-Za-z\u0400-\u04ff])))?"
 )
 XML_TAG_RE = re.compile(r"</?[rx]\b[^>]*>")
 X_PLACEHOLDER_RE = re.compile(r"<\s*x\s+id\s*=\s*['\"][^'\"]+['\"]\s*/\s*>")
+R_TAG_HINT_RE = re.compile(r"<r(?:\s|>|/)|</r\b")
+X_TAG_HINT_RE = re.compile(r"<x(?:\s|>|/)|</x\b")
+BARE_AMP_RE = re.compile(r"&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-fA-F]+;)")
+NON_X_LT_RE = re.compile(r"<(?!(?:/?x(?=[\s/>]|$)))")
 UNICODE_WS_RE = re.compile(r"[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\t]+")
 UNICODE_MINUS_TRANS = str.maketrans({"\u2212": "-", "\ufe63": "-", "\uff0d": "-"})
 LEADING_ENDASH_RE = re.compile(r"(?<![A-Za-z0-9.])[\u2013\u2014](?=[ \t]*\d)")
@@ -146,12 +152,20 @@ class GlossaryEngine:
         return out
 
 
+def _escape_plain_x_xml(text: str) -> str:
+    """对不含 <r> 样式标签的纯文本+占位符串，仅转义非 <x/> 占位符的裸 '&' 与 '<'（如 <= 0.15 mm、Q&T）。"""
+    return NON_X_LT_RE.sub("&lt;", BARE_AMP_RE.sub("&amp;", text))
+
+
 def _normalize_xml_bindings(text: str) -> tuple[bool, list[tuple[str, str]]]:
     """校验 <r id="..."> 与 <x id="..."/> XML 合法性，并返回 (所属 r_id, x_id) 绑定序列。"""
-    if "<x " not in text and "<r " not in text and "</r>" not in text:
+    has_r = bool(R_TAG_HINT_RE.search(text))
+    has_x = bool(X_TAG_HINT_RE.search(text))
+    if not has_r and not has_x:
         return True, []
+    xml_text = text if has_r else _escape_plain_x_xml(text)
     try:
-        root = ET.fromstring(f"<seg>{text}</seg>")
+        root = ET.fromstring(f"<seg>{xml_text}</seg>")
     except ET.ParseError:
         return False, []
     bindings: list[tuple[str, str]] = []
@@ -171,9 +185,12 @@ def extract_visible_text(text: str) -> str:
     """剥离 <r>/<x> 内联样式标签并还原 XML 转义（如 &lt;5 mm -> <5 mm）。"""
     if not text:
         return ""
-    if "<r " in text or "</r>" in text or "<x " in text:
+    has_r = bool(R_TAG_HINT_RE.search(text))
+    has_x = bool(X_TAG_HINT_RE.search(text))
+    if has_r or has_x:
+        xml_text = text if has_r else _escape_plain_x_xml(text)
         try:
-            return "".join(ET.fromstring(f"<seg>{text}</seg>").itertext())
+            return "".join(ET.fromstring(f"<seg>{xml_text}</seg>").itertext())
         except ET.ParseError:
             return html.unescape(XML_TAG_RE.sub("", text))
     return text
@@ -207,6 +224,13 @@ def _normalize_quant_text(text: str) -> str:
     return ORDINAL_ZH_RE.sub(" ", ORDINAL_EN_RE.sub(" ", vis))
 
 
+def _norm_num(raw: str) -> str:
+    """统一英文千分位逗号（1,000 -> 1000）与欧式/德语小数逗号（0,15 / 0,125 / 12,5 -> 0.15 / 0.125 / 12.5）。"""
+    if THOUSANDS_RE.fullmatch(raw):
+        return raw.replace(",", "")
+    return raw.replace(",", ".")
+
+
 def extract_technical_quants(text: str) -> list[dict]:
     """提取带正负号（含 Unicode 空白与数学负号）、严格/非严格比较符、直径符、基准±公差、范围或工程单位的技术量。"""
     clean = _normalize_quant_text(text)
@@ -219,14 +243,14 @@ def extract_technical_quants(text: str) -> list[dict]:
             continue
         out.append({
             "comp": COMP_MAP.get(comp_raw, comp_raw), "diam": "Ø" if diam_raw else "",
-            "num": sign_raw + m.group("num").replace(",", ""), "tol": tol,
-            "hi": (hi_sign + hi) if hi else "", "unit": unit,
+            "num": sign_raw + _norm_num(m.group("num")), "tol": _norm_num(tol) if tol else "",
+            "hi": (hi_sign + _norm_num(hi)) if hi else "", "unit": unit,
         })
     return out
 
 
 def extract_plain_numbers(text: str) -> list[str]:
-    return [m.group(0).replace(",", "") for m in re.finditer(NUM_BODY, _normalize_quant_text(text))]
+    return [_norm_num(m.group(0)) for m in re.finditer(NUM_BODY, _normalize_quant_text(text))]
 
 
 def _neutralize_term_num_diffs(src_raw: str, tgt_restored: str, matched_terms: list[dict]) -> tuple[str, str]:
@@ -382,7 +406,26 @@ def _run_self_test(pack_paths: list[Path]) -> int:
     ]
     assert run_semantic_qa("全检及百分百检验", "全检及百分百检验", "100% Inspection and 100% Inspection", "100% Inspection and 100% Inspection", {}, t_full, eng)["status"] == "pass"
     assert run_semantic_qa("全检，摆角 ≥28°", "全检，摆角 ≥28°", "100% Inspection, angle ≤28°", "100% Inspection, angle ≤28°", {}, t_full, eng)["status"] == "failed"
-    print("OK glossary_qa self-test passed (Q01/Q02/Q03/P1-09..12 R3 verified)")
+    # 纯文本 <x/> 与裸 <= / < / & 共存（非 <r>）放行；残缺 <x> 与 <r> 裸 < 仍阻断；德语小数逗号归一；ZFN/ZF-Norm/IEC 保护
+    assert run_semantic_qa("EPDM, Q&T, <= 0,15 mm, < 5 mm", '<x id="P1"/>, Q&T, <= 0,15 mm, < 5 mm',
+                           '<x id="P1"/> Q&T <= 0.15 mm <5 mm', "EPDM Q&T <= 0.15 mm <5 mm", {"P1": "EPDM"}, [], eng, "zh")["status"] == "pass"
+    for s_m, t_m, t_r, dnt in (
+        ('<x id="P1"/> <= 0,15 mm', '<x id="P1"> <= 0.15 mm', 'EPDM <= 0.15 mm', {"P1": "EPDM"}),
+        ('<x id="P1"/> <= 0,15 mm', '<x id="P1"/></x> <= 0.15 mm', 'EPDM</x> <= 0.15 mm', {"P1": "EPDM"}),
+        ('厚度 <r id="1">&lt;5 mm</r>', 'Thickness <r id="1"><5 mm</r>', 'Thickness <r id="1"><5 mm</r>', {}),
+        ("Spiel <= 0,15 mm", "间隙 <= 0.51 mm", "间隙 <= 0.51 mm", {}),
+        ("Drehmoment 85 ±0,5 N·m", "扭矩 85 ±5 N·m", "扭矩 85 ±5 N·m", {}),
+    ):
+        assert run_semantic_qa(s_m, s_m, t_m, t_r, dnt, [], eng, "zh")["status"] == "failed"
+    assert run_semantic_qa("Temp -40,5 °C bis +120,5 °C, 85 ±0,5 N·m, 0,125 mm, 0,5~2,5 mm",
+                           "Temp -40,5 °C bis +120,5 °C, 85 ±0,5 N·m, 0,125 mm, 0,5~2,5 mm",
+                           "温度 -40.5 °C 至 +120.5 °C，85 ±0.5 N·m，0.125 mm，0.5~2.5 mm",
+                           "温度 -40.5 °C 至 +120.5 °C，85 ±0.5 N·m，0.125 mm，0.5~2.5 mm", {}, [], eng, "zh")["status"] == "pass"
+    assert run_semantic_qa("步骤 1,2,3 长度 5 mm", "步骤 1,2,3 长度 5 mm", "Steps 1, 2, 3 length 5 mm", "Steps 1, 2, 3 length 5 mm", {}, [], eng)["status"] == "pass"
+    if eng.dnt_rules:
+        m_zf, d_zf = eng.mask_dnt("Nach ZFN 13001-2, ZF-Norm 5032, ZF-NORM 100 und IEC 60529")
+        assert set(d_zf.values()) == {"ZFN 13001-2", "ZF-Norm 5032", "ZF-NORM 100", "IEC 60529"}
+    print("OK glossary_qa self-test passed (Q01/Q02/Q03/P1-09..12 + DE-decimal/XML-lt/ZF-STD verified)")
     return 0
 
 
