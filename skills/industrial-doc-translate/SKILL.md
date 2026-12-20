@@ -1,14 +1,14 @@
 ---
 name: industrial-doc-translate
-description: 细分行业通用多格式翻译：面向汽配与制造业术语，默认优先原件格式直翻（Word/Excel/电子版PDF保样式公式与版面）；出双语版或遇扫描件/图片时标配图文双语重排（工程图、示意图、标识与密集数值表原件无损裁切嵌入防数字改错）。
-version: 1.2.0
+description: 细分行业通用多格式翻译：面向汽配与制造业术语，电子件默认原件格式直翻；扫描件/双语版提供「原版式保护」与「图文重排」双模式（图与密集数值表均保原图防改错），支持先看对比预览再选型。
+version: 1.3.0
 author: Kelin Pan (kelinpan0524-cell), Antigravity
 license: MIT
 platforms: [macos, linux, windows]
 metadata:
-  version: "1.2.0"
+  version: "1.3.0"
   display_name: 禾田多格式与图纸翻译
-  display_description: 面向汽配与制造业的中/英/德/西/俄五语多格式翻译（内置 250 条工业词库）。默认优先原件格式直接翻译（Word/Excel/可编辑电子版 PDF 尽可能保原版面与公式）；需要双语版或遇到扫描件/图片时，标配「图文双语重排版」：正文按标题/段落重排，工程图、示意图、标识及密集数值表原件无损裁切嵌入（密集数值表优先保原表裁图防数字改错），零 PyTorch 依赖。
+  display_description: 面向汽配与制造业的中/英/德/西/俄五语多格式翻译（内置 250 条工业词库）。可编辑 Word/Excel/电子版 PDF 默认优先原件格式直翻；扫描件、图片与双语版提供「原版式保护模式（正文原位换译文、图表原像素不动）」与「图文重排版（正文清爽重排 + 图表无损裁切嵌入）」双选，支持先看对比案例或 1 页试翻预览再拍板，零 PyTorch 依赖。
   hermes:
     tags: [翻译, 制造业, 汽配, 术语, 多格式, Excel, PDF, Word, 图片]
     related_skills: []
@@ -63,10 +63,14 @@ bash "$SKILL_DIR/scripts/doctor.sh" --setup core                                
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/probe.py" <输入文件或目录> --out work/probe.json
 ```
 
-2. **自动推荐最佳实践并询问用户**：按探查结果给出逐文件可执行方案，用户一键确认或只改其中一项（5 维正交配置见 [工作流与五维模式](references/workflow-and-modes.md)）：
-   - **全局第一默认：尽可能按原件格式直翻**（Word、Excel 与**可编辑电子版 PDF** 只要能原位翻，一律优先保原版面/样式/公式直接翻译）。
-   - **标配图文双语重排版（双语版 / 扫描件 / 图片默认）**：当需要交付**中英/多语种双语版**、原件为**扫描件 PDF/图片**，或电子版原位过密塞不下时，正文按标题与段落重排，工程图、示意图、标识及表格从原件无损裁切嵌入对应位置；**密集数值表优先保留原表裁切图**并配双语表头/注释放导读，严防 OCR 或视觉识图改错数字。
-   - 5 个独立维度：翻什么（全文 / 指定页 / 风险抽样）/ 怎么排（原件格式直翻优先 / 标配图文双语重排 / 逐条对照表）/ 怎么呈现（纯译文 / 上下双语 / 左右双语 / 工程图三件套）/ 怎么翻（`zh`/`en`/`de`/`es`/`ru` + 5 套词库 + `--extra-terms`）/ 怎么执行（Agent 分批 / 并发 API / 断点续跑）。
+2. **自动推荐最佳实践 + 对比预览选型**：按探查结果给出逐文件可执行方案，用户一键确认或只改其中一项（详见 [工作流与五维模式](references/workflow-and-modes.md) 与 [内置样式对比预览](examples/mode_comparison_preview.html)）：
+   - **电子件第一默认：原件格式直翻**（Word、Excel 与可编辑电子版 PDF 只要能原位翻，一律优先保原版面/样式/公式直接翻译）。
+   - **扫描件 / 图片 / 双语版（4 种样式供用户预览后自选，均守住“工程图与密集数值表保留原图，绝不靠 OCR 改错数字”，且须明确提醒精确度、速度与效率差异）**：
+     - **样式 1 · 左原图 + 右中文对开**（`render_preserve_layout.py --mode spread`）：**精确度★★★★★ / 速度与大批量效率最高★★★★★**，左页完整原件零改动、右页干净中文对照与表头导读，最适合几十~几百份大批量或发灰歪斜扫描件。
+     - **样式 2 · 原版式保护模式**（`render_preserve_layout.py --mode inline-footer`）：**单页最像原件★★★★★ / 速度★★★★☆**，正文、图表纯文字表头与图注均原位换矢量中文（保修订黄底与表头底色），仅锁死数值行与工程线条区像素不动，极少压线词才页底简注。
+     - **样式 3 · 图文双语重排版**（`crop_visuals.py` + `render_bilingual_doc.py --layout stacked`）：**精读校对最佳★★★★★ / 速度★★★☆☆**，正文清爽上下双语重排，图表与密集数值表无损裁切嵌入。
+     - **样式 4 · 图文纯中文重排版**（`render_bilingual_doc.py --layout monolingual`）：**扫读最快★★★★★ / 页数近原件**，正文留纯中文、图表保原图无损裁切 + 表头中文导读。
+   - **开工前先看预览**：遇到扫描件或大批量任务，先展示 `$SKILL_DIR/examples/mode_comparison_preview.png`（或抽客户文件第 1 页用 `generate_mode_preview.py` 现出对比图）再拍板。
 
 3. **抽取建单与分批翻译**：**每个源文件建独立 `.sqlite` 任务库**（建单时冻结词库快照），按需组合 5 个内置词库包（共 250 条唯一工业术语）：
 
@@ -107,11 +111,16 @@ bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_docx.py" app
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_pdf.py" apply <输入.pdf> --db work/pdf.sqlite --out work/out.pdf --overflow-html work/overflow.html
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_pdf.py" run-babeldoc <输入.pdf> --out-dir work/babeldoc --packs "$PACKS"
 
-# 标配：图文双语重排版（交付中英/多语种双语版、扫描件 PDF/图片、或电子版过密塞不下时默认）：
-#   1) 用 crop_visuals.py 按类型（drawing/diagram/dense_table/logo）无损裁图（工程图与密集表自动 >=300 DPI 且关闭边缘清理防误删数字）；
-#   2) 用 render_bilingual_doc.py 生成带目录、原位嵌图与密集表双语导读的精排双语 PDF + 离线 HTML：
+# 扫描件样式 1（左原图+右中文对开，速度/大批量效率最高）与样式 2（原版式保护，单页最像原件）：
+bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/render_preserve_layout.py" --source <扫描.pdf> --spec work/preserve_spec.json --out work/spread.pdf --mode spread
+bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/render_preserve_layout.py" --source <扫描.pdf> --spec work/preserve_spec.json --out work/preserve.pdf --mode inline-footer
+
+# 扫描件 / 双语版模式 2：图文重排版（无损裁图 + 正文重排上下双语/纯中文 + 密集数值表原图保真与表头导读）：
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/crop_visuals.py" <原件.pdf> --spec work/crops.json --out-dir work/assets
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/render_bilingual_doc.py" --doc work/bilingual_doc.json --assets work/assets/assets_manifest.json --out work/bilingual.pdf --layout stacked
+
+# 选型对比预览（生成内置 4 栏案例图，或将客户文件第 1 页双模式试翻结果拼成对比预览图与交互 HTML）：
+bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/generate_mode_preview.py" --compare --spec work/compare_spec.json --out-dir work/preview
 
 # 图片：单张工程图可选三件套，多图/图文报告默认走上方标配图文双语重排版；白底铭牌仅限无损 .png 原位替字
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_image.py" render-three-piece <输入.png> --db work/img.sqlite --out-dir work/three_piece
@@ -150,3 +159,4 @@ bash "$SKILL_DIR/scripts/doctor.sh" --self-test
 - [多格式与图片边界](references/formats-and-boundaries.md) — Excel/Word/PDF/图片/美化双引擎安全规则与已知 P2 边界
 - [术语体系与语义 QA](references/terminology-and-qa.md) — 5 包 250 词库、词库快照冻结、`<x id/>` 保护与分级 QA 门禁
 - [按需环境配置](references/env-setup.md) — L0–L3 四档能力、`doctor.sh run` 统一入口、按需安装与云电脑 Fallback
+- [内置样式对比预览案例](examples/mode_comparison_preview.html) — 100% 虚构双栏德英规范实跑的原件 vs 原版式保护 vs 图文双语 vs 纯中文 4 栏可视化对比（另有 [PNG 预览大图](examples/mode_comparison_preview.png)）

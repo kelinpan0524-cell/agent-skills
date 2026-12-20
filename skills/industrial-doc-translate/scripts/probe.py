@@ -19,9 +19,9 @@ import zipfile
 from pathlib import Path
 
 VERSIONS = {
-    "build_version": "1.2.0",
+    "build_version": "1.3.0",
     "glossary_version": "1.0.0",
-    "template_version": "1.1.0",
+    "template_version": "1.2.0",
     "manifest_schema_version": 1,
 }
 
@@ -206,7 +206,7 @@ def inspect_pdf(path: Path, env: dict) -> dict:
             doc.close()
             info.update({"pages": pages, "sampled_text_pages": f"{text_pages}/{sample_n}", "sampled_image_pages": f"{image_pages}/{sample_n}", "has_links": has_links})
             if text_pages == 0:
-                info["recommended"] = "扫描件/图纸 PDF（不可原位改字）：默认走标配图文双语重排版（多模态每批 3-6 页识图翻译正文按标题/段落重排，工程图/示意图/标识与密集数值表用 crop_visuals.py 原件无损裁切嵌入，密集数值表优先保原表裁图防数字改错）"
+                info["recommended"] = "扫描件/图纸 PDF（不可原位改字）：先看样式对比预览（examples/mode_comparison_preview.png）再选 4 种保原图不改错数字模式：①左原图+右中文对开（速度/批量效率/稳定性最高）；②原版式保护（单页最像原件）；③图文双语重排（精读校对最佳）；④图文纯中文重排（扫读最快）"
             elif pages > 30:
                 info["recommended"] = "大页数电子版 PDF：默认优先原件格式直翻（建议先风险抽样试翻 3 页确认词表，再副本试排/BabelDOC 原位直翻）；若要交付双语版或原位过密，改走标配图文双语重排版（密集数值表保原表裁图）"
             elif image_pages > 0:

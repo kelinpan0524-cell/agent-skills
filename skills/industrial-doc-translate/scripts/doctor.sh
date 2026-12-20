@@ -92,7 +92,7 @@ if target.is_file():
 merged = list(dict.fromkeys(existing + new_comps)) if preset != "minimal" else []
 payload = {
     "schema_version": 1,
-    "skill_version": "1.2.0",
+    "skill_version": "1.3.0",
     "preset": preset,
     "os": platform.system().lower(),
     "components": merged,
@@ -306,6 +306,10 @@ with tempfile.TemporaryDirectory(prefix="idt_selftest_") as td:
     )
     subprocess.run(
         [sys.executable, str(skill_dir / "scripts/render_bilingual_doc.py"), "--self-test"],
+        capture_output=True, text=True, check=True,
+    )
+    subprocess.run(
+        [sys.executable, str(skill_dir / "scripts/render_preserve_layout.py"), "--self-test"],
         capture_output=True, text=True, check=True,
     )
 print(f"OK industrial-doc-translate offline self-test passed ({len(packs)} packs, {len(py_scripts)} scripts)")
