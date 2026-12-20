@@ -187,7 +187,7 @@ def _render_protected_card(pr_item: dict[str, Any], stats: dict[str, int]) -> st
 def render_preserve_layout(
     source_path: Path, spec_path: Path, out_path: Path, *,
     mode: str = "inline-footer", theme: str = "slate", dpi: int = 200,
-    max_bg_std: float = 28.0, show_protected_frames: bool = True,
+    max_bg_std: float = 28.0, show_protected_frames: bool = False,
     coverage_path: Path | None = None, preview_png: Path | None = None,
     allow_html_only: bool = False,
 ) -> dict[str, Any]:
@@ -433,15 +433,15 @@ def main() -> int:
     ap.add_argument("--mode", choices=["inline-footer", "spread"], default="inline-footer")
     ap.add_argument("--theme", choices=["slate", "mono", "industrial-red"], default="slate")
     ap.add_argument("--dpi", type=int, default=200); ap.add_argument("--max-bg-std", type=float, default=28.0)
-    ap.add_argument("--no-protected-frames", action="store_true"); ap.add_argument("--coverage")
-    ap.add_argument("--preview-png"); ap.add_argument("--allow-html-only", action="store_true")
+    ap.add_argument("--show-protected-frames", action="store_true"); ap.add_argument("--no-protected-frames", action="store_true")
+    ap.add_argument("--coverage"); ap.add_argument("--preview-png"); ap.add_argument("--allow-html-only", action="store_true")
     ap.add_argument("--self-test", action="store_true")
     a = ap.parse_args()
     if a.self_test: return _run_self_test()
     if not (a.source and a.spec and a.out): ap.error("需要提供 --source、--spec 与 --out（或传 --self-test）")
     res = render_preserve_layout(
         Path(a.source), Path(a.spec), Path(a.out), mode=a.mode, theme=a.theme, dpi=a.dpi, max_bg_std=a.max_bg_std,
-        show_protected_frames=not a.no_protected_frames, coverage_path=Path(a.coverage) if a.coverage else None,
+        show_protected_frames=(a.show_protected_frames and not a.no_protected_frames), coverage_path=Path(a.coverage) if a.coverage else None,
         preview_png=Path(a.preview_png) if a.preview_png else None, allow_html_only=a.allow_html_only,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))

@@ -51,7 +51,7 @@
 
 1. **扫描件原版式保护模式（`render_preserve_layout.py` + `templates/preserve_layout.html`）**：
    - 以原件扫描页为底纸，白底/纯色宽松正文、纯文字表头格（`role: "table_header"`，内采样主导底色并居中加粗保留表格框线）、栏标题与图注均采用矢量文字原位替换（可复制可搜索，支持 `highlight: true` 保留修订黄底高亮）；仅将**数值数据行、工程线条剖面区、材料表数据区**划入 `protected_regions` 像素一刀不动。表头均原位翻完时页底不挂大块解释卡，仅按需作极简补充；大批量或老旧发灰件可传 `--mode spread` 切为左原图+右中文对开页。
-   - 硬门禁：受保护区与任意原位文字框重叠检测 `protected_overlaps == 0`（相交自动外置拒贴）；复杂底纹（边界标准差超阈值）自动外置防贴膏药；QA `failed` 项拒贴原图并红标 `[QA FAILED]`。
+   - 硬门禁：受保护区与任意原位文字框重叠检测 `protected_overlaps == 0`（相交自动外置拒贴；默认隐藏保护虚线框保持纯净原件视觉，需可视化核验边界可加 `--show-protected-frames`）；复杂底纹（边界标准差超阈值）自动外置防贴膏药；QA `failed` 项拒贴原图并红标 `[QA FAILED]`。
 2. **图文双语 / 纯中文重排版（`render_bilingual_doc.py` + `templates/bilingual_doc.html`）**：
    - 面向**中英 / 多语种双语版**或希望摆脱老旧扫描底纹的正式阅读交付：按标题（自动生成目录）、段落、列表、警示框与轻量表重排正文（`stacked` 上下双语 / `side-by-side` 左右双语 / `monolingual` 纯中文）；工程图、示意图、标识及密集数值表通过 `assets_manifest.json` 无损 base64 内联嵌入原位（零裂图、离线单文件可看）。
    - 强门禁：引用缺失 `asset_id` 直接阻断报错；任意块/单元格 `status == "failed"` 一律保原文并红标 `[QA FAILED]`；高密度数字文字表自动触发 `dense_table_warnings` 提醒改用 `dense_table` 原表裁图；无 Chrome 环境可传 `--allow-html-only` 交付完整离线单文件 HTML。

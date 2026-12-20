@@ -84,5 +84,5 @@ bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/render_preserve_layo
   --source <扫描.pdf> --spec work/preserve_spec.json --out work/preserve.pdf --mode inline-footer
 ```
 
-   - **精细分层保护（表头图注原位直译 + 仅锁数值与图线）**：图表中的**纯文字表头格**（标 `role: "table_header"`，自动采样格内浅灰/白底色并保留外圈黑框线）、工程图栏标题与图下注释均优先直接原位换中文；**仅将纯数值数据行与工程线条剖面区划入 `protected_regions` 像素锁死**（`protected_overlaps == 0`）。当表头图注均已原位翻完时，页底不再挂大块解释区，仅对极少数图内压线词汇作 1 行简注。
+   - **精细分层保护（表头图注原位直译 + 仅锁数值与图线）**：图表中的**纯文字表头格**（标 `role: "table_header"`，自动采样格内浅灰/白底色并保留外圈黑框线）、工程图栏标题与图下注释均优先直接原位换中文；**仅将纯数值数据行与工程线条剖面区划入 `protected_regions` 像素锁死**（`protected_overlaps == 0`，默认隐藏绿虚线框保持纯净原件观感，核验边界时可加 `--show-protected-frames`）。当表头图注均已原位翻完时，页底不再挂大块解释区，仅对极少数图内压线词汇作 1 行简注。
    - **防“白膏药”底色采样与退避**：自动采样周边真实纸色填充（并支持 `highlight: true` 保留原件修订黄底高亮）；若遇复杂底纹或杂乱灰底（边界方差超阈值），自动不硬贴而外置，或直接传 `--mode spread` 切为「左原图、右中文导读」对开页。
