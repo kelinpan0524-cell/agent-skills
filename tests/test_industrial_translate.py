@@ -835,7 +835,32 @@ def run_all() -> None:
         # 4. Codex P0-01 + P1-01..P1-14 对抗回归
         _test_codex_adversarial(t, env)
 
-    print("✓ ALL regression tests passed (E01-E04/Q01-Q03/L01-L03/V01 + Codex R1/R2/R3 all items)")
+        # 5. 德英混排 PDF 回归：裸 <= / < / & 与 <x/> 共存、德语小数逗号（0,15 / ±0,5）与 ZFN/ZF-Norm/IEC 标准号保护
+        eng_de = gqa.GlossaryEngine(PACKS)
+        src_de = "Anforderung nach ZFN 13001-2 (ZF-Norm 5032 / IEC 60529): EPDM Dichtmanschette Q&T, Spiel <= 0,15 mm, Drehmoment 85 ±0,5 N·m, Temp -40,5 °C bis +120,5 °C."
+        m_de, d_de = eng_de.mask_dnt(src_de)
+        assert {"ZFN 13001-2", "ZF-Norm 5032", "IEC 60529", "EPDM"}.issubset(set(d_de.values())), f"Missing DNT values: {d_de}"
+        p_inv = {v: k for k, v in d_de.items()}
+        tgt_de_masked = (
+            f'按 <x id="{p_inv["ZFN 13001-2"]}"/>（<x id="{p_inv["ZF-Norm 5032"]}"/> / <x id="{p_inv["IEC 60529"]}"/>）要求：'
+            f'<x id="{p_inv["EPDM"]}"/> 调质 Q&T 防尘套，间隙 <= 0.15 mm，扭矩 85 ±0.5 N·m，温度 -40.5 °C 至 +120.5 °C。'
+        )
+        tgt_de_restored = eng_de.restore_dnt(tgt_de_masked, d_de)
+        qa_ok = gqa.run_semantic_qa(src_de, m_de, tgt_de_masked, tgt_de_restored, d_de, [], eng_de, target_lang="zh")
+        assert qa_ok["status"] == "pass", f"Expected DE/EN QA pass, got {qa_ok}"
+        # 反例：比较符翻转（<= -> >=）与残缺 <x 仍必须硬阻断
+        qa_flip = gqa.run_semantic_qa(
+            src_de, m_de, tgt_de_masked.replace("<= 0.15", ">= 0.15"),
+            tgt_de_restored.replace("<= 0.15", ">= 0.15"), d_de, [], eng_de, target_lang="zh",
+        )
+        assert qa_flip["status"] == "failed", f"Expected comparator flip blocked, got {qa_flip}"
+        qa_bad_x = gqa.run_semantic_qa(
+            src_de, m_de, tgt_de_masked.replace(f'<x id="{p_inv["EPDM"]}"/>', f'<x id="{p_inv["EPDM"]}">'),
+            tgt_de_restored, d_de, [], eng_de, target_lang="zh",
+        )
+        assert qa_bad_x["status"] == "failed", f"Expected broken <x> blocked, got {qa_bad_x}"
+
+    print("✓ ALL regression tests passed (E01-E04/Q01-Q03/L01-L03/V01 + Codex R1/R2/R3 + DE-XML/Decimal/ZF-STD all items)")
 
 
 if __name__ == "__main__":
