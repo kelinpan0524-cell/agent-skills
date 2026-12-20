@@ -145,7 +145,7 @@ def build_comparison_board(
     *,
     source_image: Path | None = None,
     title: str = "扫描件 / 图文 PDF 多种翻译样式对比预览（请选型后开工）",
-    subtitle: str = "可编辑电子版（Word/Excel/电子版PDF）默认优先原件格式直翻；以下 4 种扫描件模式均守住「工程图与密集数值表原图零改动，防 OCR 改错数字」。",
+    subtitle: str = "可编辑电子件（Word/Excel/电子版PDF）默认优先原件格式直翻，同时亦支持按需改选下方任意样式；以下 4 种样式均守住「工程图与密集数值表原图零改动，防 OCR 改错数字」。",
 ) -> dict[str, Any]:
     cards_html = []
     matrix_rows = []

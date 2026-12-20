@@ -208,11 +208,11 @@ def inspect_pdf(path: Path, env: dict) -> dict:
             if text_pages == 0:
                 info["recommended"] = "扫描件/图纸 PDF（不可原位改字）：先看样式对比预览（examples/mode_comparison_preview.png）再选 4 种保原图不改错数字模式：①左原图+右中文对开（速度/批量效率/稳定性最高）；②原版式保护（单页最像原件）；③图文双语重排（精读校对最佳）；④图文纯中文重排（扫读最快）"
             elif pages > 30:
-                info["recommended"] = "大页数电子版 PDF：默认优先原件格式直翻（建议先风险抽样试翻 3 页确认词表，再副本试排/BabelDOC 原位直翻）；若要交付双语版或原位过密，改走标配图文双语重排版（密集数值表保原表裁图）"
+                info["recommended"] = "大页数电子版 PDF：默认优先原件格式直翻（建议先风险抽样试翻 3 页，再原位直翻）；亦支持改选左原图+右中文对开、原版式保护或图文双语/纯中文重排"
             elif image_pages > 0:
-                info["recommended"] = "可编辑电子版图文 PDF：默认优先原件格式直翻（BabelDOC / PyMuPDF 副本试排保原版面与插图）；若要交付双语版或原位过密塞不下，改走标配图文双语重排版（工程图/示意图/密集数值表无损裁切嵌入）"
+                info["recommended"] = "可编辑电子版图文 PDF：默认优先原件格式直翻（BabelDOC/PyMuPDF 副本试排保原版面与插图）；亦支持按需改选左原图+右中文对开、原版式保护或图文双语/纯中文重排"
             else:
-                info["recommended"] = "可编辑电子版文字 PDF：默认优先原件格式直翻（BabelDOC / PyMuPDF 副本试排保原版面）；如需双语版，改走标配图文双语重排版"
+                info["recommended"] = "可编辑电子版文字 PDF：默认优先原件格式直翻（BabelDOC/PyMuPDF 副本试排保原版面）；亦支持按需改选双语重排、对开对照等全部样式"
             return info
         except Exception as exc:
             info["error"] = str(exc)
