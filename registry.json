@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-20",
+  "updated": "2026-12-23",
   "skills": [
     {
       "name": "contract-redact",
@@ -73,6 +73,30 @@
         "python3"
       ],
       "entry": "skills/tailnet-audit/SKILL.md"
+    },
+    {
+      "name": "100x-optimization-review",
+      "description": "「许愿式 100 倍优化」评审：从第一性原理找真实极限，先给有依据、有收益评估、有最小验证的方案，暂不动手。",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows"
+      ],
+      "kind": "read-only",
+      "requires": [],
+      "entry": "skills/100x-optimization-review/SKILL.md"
+    },
+    {
+      "name": "cognitive-blindspot-daily",
+      "description": "每天一课的认知盲区学习：按最近发展区（ZPD）选题，先反直觉案例后原理，出思考题并按回答调难度。",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows"
+      ],
+      "kind": "read-only",
+      "requires": [],
+      "entry": "skills/cognitive-blindspot-daily/SKILL.md"
     }
   ]
 }
