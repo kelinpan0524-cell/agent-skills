@@ -31,8 +31,12 @@ UNIT_DIM_MAP = {
     "mm": "len", "cm": "len", "m": "len", "μm": "len", "N": "force", "kN": "force", "Pa": "press", "kPa": "press", "MPa": "press", "GPa": "press", "bar": "press", "psi": "press",
     "ms": "time", "s": "time", "min": "time", "h": "time", "g": "mass", "kg": "mass", "N·m": "torque", "°C": "temp", "°F": "temp", "°": "angle", "HRC": "hard", "HBW": "hard", "HV": "hard",
     "mA": "curr", "A": "curr", "mV": "volt", "V": "volt", "W": "pwr", "kW": "pwr", "Hz": "freq", "kHz": "freq", "rpm": "freq", "Ω": "res", "kΩ": "res", "MΩ": "res",
-    "J": "energy", "kJ": "energy", "L": "vol", "mL": "vol", "dB": "db", "%": "pct", "cycles": "cnt", "": "none",
+    "J": "energy", "kJ": "energy", "L": "vol", "mL": "vol", "dB": "db", "%": "pct", "cycles": "cnt", "ratio_spec": "ratio", "": "none",
 }
+RATIO_SPEC_RE = re.compile(
+    rf"(?P<comp>>=|<=|≥|≤|≧|≦|<|>)?[ \t]*(?<![A-Za-z0-9:.])(?P<a>\d+(?:[.,]\d+)?)(?::| : )(?P<b>\d+(?:[.,]\d+)?)"
+    rf"(?![A-Za-z0-9:]|\.\d|\s*(?:{UNIT_ML_PAT}|{UNIT_ZH})|[ \t]*{UNIT_SL_PAT}|[ \t]*\r?\n[ \t]*{UNIT_NL1_PAT})"
+)
 THOUSANDS_RE, SINGLE_EU3_RE, EU3_IN_TEXT_RE = re.compile(r"^[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?$"), re.compile(r"^[1-9]\d{0,2},\d{3}$"), re.compile(r"(?<![\d,])[1-9]\d{0,2},\d{3}(?![\d,])")
 EU_DEC_CUE_RE, DOT_DEC_RE, MULTI_THOU_RE, ISO_DATE_RE = re.compile(r"(?<![\d,])(?:0,\d+|\d+,\d{1,2})(?![\d,])"), re.compile(r"\d+\.\d+"), re.compile(r"\d+,\d{3},\d{3}"), re.compile(r"(?<!\d)(?:19|20)\d{2}-\d{2}-\d{2}(?!\d)")
 NUM_BODY = r"(?<![\d,])[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?(?![\d,])|(?<![\d,])0,\d+(?![\d,])|(?<![\d,])\d+,\d{1,2}(?![\d,])|\d+(?:\.\d+)?"
@@ -103,7 +107,6 @@ class GlossaryEngine:
 
     @property
     def version_tag(self) -> str: return "+".join(self.pack_versions) or "none"
-
     def match_terms(self, text: str, target_lang: str = "en", reverse: bool | None = None) -> list[dict]:
         """双向术语最长覆盖优先匹配：默认 ZH→EN，target_lang 以 zh 开头或 reverse=True 时走 EN→ZH 词边界匹配。"""
         use_en = reverse if reverse is not None else target_lang.lower().startswith("zh")
@@ -116,8 +119,7 @@ class GlossaryEngine:
                 if rec["zh"] not in by_canon:
                     hit = {"direction": "en2zh", "matched_surface": surf, "matched_surfaces": [surf], **rec}
                     by_canon[rec["zh"]] = hit; hits.append(hit)
-                elif surf not in by_canon[rec["zh"]]["matched_surfaces"]:
-                    by_canon[rec["zh"]]["matched_surfaces"].append(surf)
+                elif surf not in by_canon[rec["zh"]]["matched_surfaces"]: by_canon[rec["zh"]]["matched_surfaces"].append(surf)
             return hits
         hits, by_canon, i, n = [], {}, 0, len(text)
         while i < n:
@@ -129,15 +131,12 @@ class GlossaryEngine:
                         if rec["zh"] not in by_canon:
                             hit = {"matched_surface": term, "matched_surfaces": [term], **rec}
                             by_canon[rec["zh"]] = hit; hits.append(hit)
-                        elif term not in by_canon[rec["zh"]]["matched_surfaces"]:
-                            by_canon[rec["zh"]]["matched_surfaces"].append(term)
+                        elif term not in by_canon[rec["zh"]]["matched_surfaces"]: by_canon[rec["zh"]]["matched_surfaces"].append(term)
                         i += len(term); matched = True; break
             if not matched: i += 1
         return hits
-
     def mask_dnt(self, text: str) -> tuple[str, dict[str, str]]:
-        spans = [(m.start(), m.end(), m.group(0)) for _rid, pat in self.dnt_rules for m in pat.finditer(text)]
-        spans.sort(key=lambda s: (s[0], -(s[1] - s[0])))
+        spans = sorted(((m.start(), m.end(), m.group(0)) for _rid, pat in self.dnt_rules for m in pat.finditer(text)), key=lambda s: (s[0], -(s[1] - s[0])))
         kept, last_end = [], -1
         for st, ed, val in spans:
             if st >= last_end: kept.append((st, ed, val)); last_end = ed
@@ -145,9 +144,7 @@ class GlossaryEngine:
         parts, mapping, cur = [], {}, 0
         for idx, (st, ed, val) in enumerate(kept, 1):
             pid = f"P{idx}"; parts.extend((text[cur:st], f'<x id="{pid}"/>')); mapping[pid] = val; cur = ed
-        parts.append(text[cur:])
-        return "".join(parts), mapping
-
+        parts.append(text[cur:]); return "".join(parts), mapping
     def restore_dnt(self, text: str, mapping: dict[str, str]) -> str:
         out = text
         for pid, val in mapping.items(): out = re.sub(rf"<\s*x\s+id\s*=\s*['\"]{re.escape(pid)}['\"]\s*/\s*>", val, out)
@@ -155,7 +152,6 @@ class GlossaryEngine:
 
 
 def _escape_plain_x_xml(text: str) -> str: return NON_X_LT_RE.sub("&lt;", BARE_AMP_RE.sub("&amp;", text))
-
 def _normalize_xml_bindings(text: str) -> tuple[bool, list[tuple[str, str]]]:
     has_r, has_x = bool(R_TAG_HINT_RE.search(text)), bool(X_TAG_HINT_RE.search(text))
     if not has_r and not has_x: return True, []
@@ -167,7 +163,6 @@ def _normalize_xml_bindings(text: str) -> tuple[bool, list[tuple[str, str]]]:
         if node.tag == "x": bindings.append((cur_r, node.attrib.get("id", "")))
         for ch in node: walk(ch, nr)
     walk(root, ""); return True, bindings
-
 def extract_visible_text(text: str) -> str:
     if not text: return ""
     has_r, has_x = bool(R_TAG_HINT_RE.search(text)), bool(X_TAG_HINT_RE.search(text))
@@ -175,51 +170,44 @@ def extract_visible_text(text: str) -> str:
         try: return "".join(ET.fromstring(f"<seg>{text if has_r else _escape_plain_x_xml(text)}</seg>").itertext())
         except ET.ParseError: return html.unescape(XML_TAG_RE.sub("", text))
     return text
-
 def strip_invisible(text: str) -> str:
     return "" if not text else "".join(ch for ch in text if not ch.isspace() and ch not in INVISIBLE_FILLERS and unicodedata.category(ch) not in ("Cf", "Cc"))
-
 def has_translatable_body(masked_text: str, dnt_values: list[str] | None = None) -> bool:
     if not masked_text: return False
     body = extract_visible_text(X_PLACEHOLDER_RE.sub(" ", masked_text))
     for val in sorted((v for v in (dnt_values or []) if v), key=len, reverse=True): body = body.replace(val, " ")
     body = BODY_QUANT_RE.sub(" ", LEADING_ENDASH_RE.sub("-", UNICODE_WS_RE.sub(" ", body).translate(UNICODE_MINUS_TRANS)))
     return any(ch.isalpha() for ch in strip_invisible(body))
-
 def _normalize_quant_text(text: str) -> str:
     return DIM23_RE.sub(" ", ORDINAL_ZH_RE.sub(" ", ORDINAL_EN_RE.sub(" ", LEADING_ENDASH_RE.sub("-", UNICODE_WS_RE.sub(" ", extract_visible_text(text)).translate(UNICODE_MINUS_TRANS)))))
-
 def _norm_num(raw: str, eu_decimal: bool = False) -> str:
     return raw.replace(",", ".") if (eu_decimal and SINGLE_EU3_RE.fullmatch(raw)) else (raw.replace(",", "") if THOUSANDS_RE.fullmatch(raw) else raw.replace(",", "."))
-
 def _is_eu_decimal_context(src: str) -> bool:
     return bool(EU3_IN_TEXT_RE.search(src) and EU_DEC_CUE_RE.search(src) and not DOT_DEC_RE.search(src) and not MULTI_THOU_RE.search(src))
-
 def _find_leaked_pasteguard(src_text: str, tgt_text: str) -> list[str]:
     s_set = {re.sub(r"\s+", "", m.group(0)) for m in PASTEGUARD_SPLIT_RE.finditer(src_text)}
     return sorted({re.sub(r"\s+", "", m.group(0)) for m in PASTEGUARD_SPLIT_RE.finditer(tgt_text) if re.sub(r"\s+", "", m.group(0)) not in s_set})
-
 def _norm_unit(raw: str) -> str:
     u = raw.strip().lstrip("-")
     if not u: return ""
     if u in UNIT_NORM_MAP: return UNIT_NORM_MAP[u]
     low = u.lower()
     return UNIT_NORM_MAP[low] if low in UNIT_NORM_MAP else ("cycles" if low.endswith(("cycle", "cycles")) else u)
-
-
 def extract_technical_quants(text: str, eu_decimal: bool = False) -> list[dict]:
-    clean, out = ISO_DATE_RE.sub(" ", _normalize_quant_text(text)), []
+    clean, found, r_spans = ISO_DATE_RE.sub(" ", _normalize_quant_text(text)), [], []
+    for rm in RATIO_SPEC_RE.finditer(clean):
+        r_spans.append((rm.start(), rm.end())); rc = rm.group("comp") or ""
+        found.append((rm.start(), {"comp": COMP_MAP.get(rc, rc), "diam": "", "num": f"{_norm_num(rm.group('a'), eu_decimal)}:{_norm_num(rm.group('b'), eu_decimal)}", "tol": "", "hi": "", "unit": "ratio_spec"}))
     for m in QUANT_RE.finditer(clean):
+        if any(m.start() < re_ and m.end() > rs for rs, re_ in r_spans): continue
         comp_raw, diam_raw, sign_raw = m.group("comp") or "", m.group("diam") or "", m.group("sign") or ""
         tol, hi, hi_sign = m.group("tol") or "", m.group("hi") or "", m.group("hi_sign") or ""
         unit = _norm_unit(m.group("unit") or m.group("unit_s") or m.group("unit_s2") or "")
         if not (comp_raw or diam_raw or sign_raw or tol or hi or unit): continue
-        out.append({"comp": COMP_MAP.get(comp_raw, comp_raw), "diam": "Ø" if diam_raw else "",
-                    "num": sign_raw + _norm_num(m.group("num"), eu_decimal), "tol": _norm_num(tol, eu_decimal) if tol else "",
-                    "hi": (hi_sign + _norm_num(hi, eu_decimal)) if hi else "", "unit": unit})
-    return out
-
-
+        found.append((m.start(), {"comp": COMP_MAP.get(comp_raw, comp_raw), "diam": "Ø" if diam_raw else "",
+                      "num": sign_raw + _norm_num(m.group("num"), eu_decimal), "tol": _norm_num(tol, eu_decimal) if tol else "",
+                      "hi": (hi_sign + _norm_num(hi, eu_decimal)) if hi else "", "unit": unit}))
+    return [q for _, q in sorted(found, key=lambda x: x[0])]
 def extract_plain_numbers(text: str, eu_decimal: bool = False) -> list[str]:
     return [_norm_num(m.group(0), eu_decimal) for m in re.finditer(NUM_BODY, _normalize_quant_text(text))]
 
@@ -337,92 +325,113 @@ def run_semantic_qa(
     return {"status": "failed" if blockers else ("warn" if warnings else "pass"), "blockers": blockers, "warnings": warnings}
 
 
+SOFT_TAIL_RE = re.compile(r"(?:(?:DIN|EN|ISO|IEC|IATF|ASME|ASTM|SAE|JIS|VDA|GB/T|QC/T|JB/T|ZFN)|(?:>=|<=|≥|≤|<|>|±|\+/-)|[A-Za-z0-9.]-)$")
+SOFT_HEAD_RE = re.compile(r"^(?:(?:kN|MPa|GPa|kPa|Pa|N·m|Nm|mm|μm|µm|um|cm|ms|min|hrs?|cycles?|°C|℃|°|%|小时|分钟|毫米|微米|厘米|牛·米|牛米|千牛|兆帕|千帕|千克|公斤|摄氏度|次)(?![A-Za-z0-9])|[YBJ]\d|\d{3,6}\b)")
+COL_SIGN_TAIL_RE, COL_UNIT_HEAD_RE = re.compile(r"(?<![A-Za-z0-9.])[+\-\u2212\u2013\u2014]$"), re.compile(rf"^(?:{UNIT_ML_PAT}|{UNIT_NL1_PAT}|{UNIT_ZH})")
+def _join_soft_lines(raw: str) -> str:
+    out = ""
+    for ln in (s.strip() for s in raw.splitlines() if s.strip()):
+        if not out: out = ln
+        elif ("\u4e00" <= out[-1] <= "\u9fff" and "\u4e00" <= ln[0] <= "\u9fff") or (len(out) >= 2 and out[-1] == "-" and (out[-2].isalnum() or out[-2] == ".") and ln[0].isalnum()): out += ln
+        else: out += " " + ln
+    return out
+
 def audit_translated_pdf_pages(src_pdf: Path | str, tgt_pdf: Path | str, engine: GlossaryEngine | None = None, pages: list[int] | None = None) -> dict:
-    """BabelDOC 译后页级体检：页数一致、精确禁译项集合、双向工程量与同量纲顺序、裸数防篡改与跨行 [[...]] 零残留。"""
+    """BabelDOC 译后页级体检：页数一致、同栏先合并再跨栏排序、精确禁译项、双向工程量/比例与同量纲顺序、裸数防篡改与跨行 [[...]] 零残留。"""
     import pymupdf  # type: ignore
     eng, sdoc, tdoc = engine or GlossaryEngine(), pymupdf.open(str(src_pdf)), pymupdf.open(str(tgt_pdf))
     try:
-        sp, tp = len(sdoc), len(tdoc)
-        sel = sorted({int(p) for p in pages if 1 <= int(p) <= sp}) if pages else None
-        if sel is not None:
-            pairs = [(p, p - 1, p - 1) for p in sel] if tp == sp else ([(p, p - 1, idx) for idx, p in enumerate(sel)] if tp == len(sel) else [])
-            tot_b = 0 if pairs else 1
+        sp, tp, audit_b = len(sdoc), len(tdoc), []
+        if pages is not None:
+            raw_req = [int(p) for p in pages]
+            oob, sel = [p for p in raw_req if p < 1 or p > sp], sorted({p for p in raw_req if 1 <= p <= sp})
+            if not sel or oob:
+                pairs = []; audit_b.append(f"invalid_or_empty_pages_checked: requested={raw_req}, src_pages={sp}")
+            elif tp == sp: pairs = [(p, p - 1, p - 1) for p in sel]
+            elif tp == len(sel): pairs = [(p, p - 1, idx) for idx, p in enumerate(sel)]
+            else: pairs = []; audit_b.append(f"page_count_mismatch: requested={len(sel)}, src_pages={sp}, tgt_pages={tp}")
         else:
-            pairs, tot_b = [(i + 1, i, i) for i in range(min(sp, tp))], int(sp != tp)
-        reports, leaked_all, failed_pages, tot_w = [], [], [], 0
+            pairs = [(i + 1, i, i) for i in range(min(sp, tp))]
+            if sp != tp or not pairs: audit_b.append(f"page_count_mismatch_or_empty: src_pages={sp}, tgt_pages={tp}")
+        reports, leaked_all, failed_pages, tot_b, tot_w = [], [], [], len(audit_b), 0
         def _ptxt(pg) -> str:
-            bks = sorted((b for b in pg.get_text("blocks") if len(b) > 4 and str(b[4]).strip()), key=lambda b: (round(float(b[1]) / 8.0), round(float(b[0]), 1)))
-            return "\n".join(" ".join(str(b[4]).split()) for b in bks) or (pg.get_text("text") or "")
+            subs: list[list] = []
+            for b in pg.get_text("dict").get("blocks", []):
+                if b.get("type") != 0: continue
+                cur = None
+                for ln in b.get("lines", []):
+                    t = "".join(s.get("text", "") for s in ln.get("spans", [])).strip()
+                    if not t or not ln.get("bbox"): continue
+                    x0, y0, x1, y1 = (float(v) for v in ln["bbox"])
+                    if cur is not None and min(x1, cur[2]) - max(x0, cur[0]) > 0:
+                        cur[0], cur[1], cur[2], cur[3], cur[5] = min(cur[0], x0), min(cur[1], y0), max(cur[2], x1), max(cur[3], y1), max(y1 - y0, 8.0); cur[4].append(t)
+                    else:
+                        if cur is not None: subs.append([*cur[:4], _join_soft_lines("\n".join(cur[4])), cur[5]])
+                        cur = [x0, y0, x1, y1, [t], max(y1 - y0, 8.0)]
+                if cur is not None: subs.append([*cur[:4], _join_soft_lines("\n".join(cur[4])), cur[5]])
+            subs.sort(key=lambda b: (b[1], b[0])); merged: list[list] = []
+            for x0, y0, x1, y1, txt, lh in subs:
+                prev = next((g for g in reversed(merged) if min(x1, g[2]) - max(x0, g[0]) > 0 and (abs(x0 - g[0]) <= 18.0 or (x0 >= g[0] - 4.0 and x1 <= g[2] + 4.0) or (g[0] >= x0 - 4.0 and g[2] <= x1 + 4.0))), None)
+                gap, min_gap = ((y0 - prev[3]), -max(3.5, prev[5] * 0.45)) if prev is not None else (999.0, -3.5)
+                if prev is not None and y0 > prev[1] + 1.0 and min_gap <= gap <= min(6.0, prev[5] * 0.65) and (SOFT_TAIL_RE.search(prev[4]) or SOFT_HEAD_RE.search(txt)):
+                    prev[:] = [min(prev[0], x0), min(prev[1], y0), max(prev[2], x1), max(prev[3], y1), _join_soft_lines(prev[4] + "\n" + txt), lh]
+                elif prev is not None and y0 > prev[1] + 1.0 and min_gap <= gap <= max(18.0, prev[5] * 1.8) and (
+                    ("[[" in prev[4] and "]]" not in prev[4][prev[4].rfind("[["):])
+                    or (COL_SIGN_TAIL_RE.search(prev[4]) and txt[0].isdigit())
+                    or (prev[4][-1].isdigit() and COL_UNIT_HEAD_RE.match(txt))
+                ):
+                    prev[:] = [min(prev[0], x0), min(prev[1], y0), max(prev[2], x1), max(prev[3], y1), prev[4] + "\n" + txt, lh]
+                else: merged.append([x0, y0, x1, y1, txt, lh])
+            merged.sort(key=lambda b: (b[1], b[0])); rows: list[list[list]] = []
+            for it in merged: (rows[-1].append(it) if rows and abs(it[1] - rows[-1][0][1]) <= 5.0 else rows.append([it]))
+            return "\n".join(it[4] for r in rows for it in sorted(r, key=lambda b: b[0])) or _join_soft_lines(pg.get_text("text") or "")
         _nd = lambda v: re.sub(r"\s+", "", re.sub(f"[{DIAMETER_CHARS}]", "Ø", v))
         for p_no, si, ti in pairs:
-            stxt, ttxt = _ptxt(sdoc[si]), _ptxt(tdoc[ti])
-            pb, pw = [], []
-            if (lk := _find_leaked_pasteguard(stxt, ttxt)):
-                pb.append(f"pasteguard_placeholder_leaked: {lk[:5]}"); leaked_all.extend(lk)
+            stxt, ttxt = _ptxt(sdoc[si]), _ptxt(tdoc[ti]); pb, pw = [], []
+            if (lk := _find_leaked_pasteguard(stxt, ttxt)): pb.append(f"pasteguard_placeholder_leaked: {lk[:5]}"); leaked_all.extend(lk)
             sm, sdmap = eng.mask_dnt(stxt); tm, tdmap = eng.mask_dnt(ttxt)
             sc, tc = Counter(_nd(v) for v in sdmap.values()), Counter(_nd(v) for v in tdmap.values())
-            if sc != tc:
-                pb.append(f"dnt_mismatch: missing={sorted((sc - tc).elements())[:6]} extra={sorted((tc - sc).elements())[:6]}")
+            if sc != tc: pb.append(f"dnt_mismatch: missing={sorted((sc - tc).elements())[:6]} extra={sorted((tc - sc).elements())[:6]}")
             sm_eff, tm_eff = _neutralize_term_num_diffs(sm, tm, eng.match_terms(sm, target_lang="zh") + eng.match_terms(sm, target_lang="en"))
-            ok_q, q_err = _quants_compatible(extract_technical_quants(sm_eff), extract_technical_quants(tm_eff))
-            used_eu = False
-            if not ok_q and _is_eu_decimal_context(sm_eff):
-                if _quants_compatible(extract_technical_quants(sm_eff, True), extract_technical_quants(tm_eff, True))[0]: ok_q, used_eu = True, True
+            ok_q, q_err = _quants_compatible(extract_technical_quants(sm_eff), extract_technical_quants(tm_eff)); used_eu = False
+            if not ok_q and _is_eu_decimal_context(sm_eff) and _quants_compatible(extract_technical_quants(sm_eff, True), extract_technical_quants(tm_eff, True))[0]: ok_q, used_eu = True, True
             if not ok_q: pb.append(q_err)
             sn, tn = Counter(extract_plain_numbers(sm_eff, used_eu)), Counter(extract_plain_numbers(tm_eff, used_eu))
-            if sn != tn:
-                pb.append(f"plain_number_mismatch: missing={sorted((sn - tn).elements())[:6]} extra={sorted((tn - sn).elements())[:6]}")
+            if sn != tn: pb.append(f"plain_number_mismatch: missing={sorted((sn - tn).elements())[:6]} extra={sorted((tn - sn).elements())[:6]}")
             for guard in eng.narrowing_guards:
-                if _guard_triggered(guard, stxt) and not any(tok in stxt for tok in guard.get("source_must_not_contain_any", [])):
-                    if re.search(guard["target_forbidden_regex"], ttxt): pb.append(f"standard_narrowed({guard['id']})")
+                if _guard_triggered(guard, stxt) and not any(tok in stxt for tok in guard.get("source_must_not_contain_any", [])) and re.search(guard["target_forbidden_regex"], ttxt): pb.append(f"standard_narrowed({guard['id']})")
             if pb: failed_pages.append(p_no)
             tot_b += len(pb); tot_w += len(pw)
             reports.append({"page": p_no, "status": "failed" if pb else ("warn" if pw else "pass"), "blockers": pb, "warnings": pw})
-        return {"status": "failed" if tot_b else ("warn" if tot_w else "pass"), "src_pages": sp, "tgt_pages": tp,
-                "pages_checked": len(pairs), "pages_failed": failed_pages, "total_blockers": tot_b, "total_warnings": tot_w,
-                "leaked_placeholders": sorted(set(leaked_all)), "page_reports": reports}
-    finally:
-        sdoc.close(); tdoc.close()
-
+        return {"status": "failed" if tot_b else ("warn" if tot_w else "pass"), "src_pages": sp, "tgt_pages": tp, "pages_checked": len(pairs), "pages_failed": failed_pages, "total_blockers": tot_b, "total_warnings": tot_w, "blockers": audit_b, "leaked_placeholders": sorted(set(leaked_all)), "page_reports": reports}
+    finally: sdoc.close(); tdoc.close()
 
 def _run_self_test(pack_paths: list[Path]) -> int:
     eng = GlossaryEngine(pack_paths)
     for s_raw, s_m, t_m, t_r, dnt in (
-        ("A 10 mm，B 20 mm", "A 10 mm，B 20 mm", "A 20 mm, B 10 mm", "A 20 mm, B 10 mm", {}),
-        ("Width 10 mm, height 10 cm", "Width 10 mm, height 10 cm", "宽 10 cm，高 10 mm", "宽 10 cm，高 10 mm", {}),
-        ("厚度 ≥5 mm", "厚度 ≥5 mm", "Thickness ≤5 mm", "Thickness ≤5 mm", {}),
-        ("厚度 <5 mm", "厚度 <5 mm", "Thickness >5 mm", "Thickness >5 mm", {}),
+        ("A 10 mm，B 20 mm", "A 10 mm，B 20 mm", "A 20 mm, B 10 mm", "A 20 mm, B 10 mm", {}), ("Width 10 mm, height 10 cm", "Width 10 mm, height 10 cm", "宽 10 cm，高 10 mm", "宽 10 cm，高 10 mm", {}),
+        ("厚度 ≥5 mm", "厚度 ≥5 mm", "Thickness ≤5 mm", "Thickness ≤5 mm", {}), ("厚度 <5 mm", "厚度 <5 mm", "Thickness >5 mm", "Thickness >5 mm", {}),
         ('厚度 <r id="1">&lt;5 mm</r>', '厚度 <r id="1">&lt;5 mm</r>', 'Thickness <r id="1">&gt;5 mm</r>', 'Thickness <r id="1">&gt;5 mm</r>', {}),
-        ("电流 <5A", "电流 <5A", "Current >5A", "Current >5A", {}),
-        ("电压 -5V", "电压 -5V", "Voltage 5V", "Voltage 5V", {}),
-        ("Voltage -\n5V", "Voltage -\n5V", "电压 5V", "电压 5V", {}),
-        ("Current 5\nA", "Current 5\nA", "Current 5\nV", "Current 5\nV", {}),
-        ("Current 5\nA max", "Current 5\nA max", "电流 5\nV max", "电流 5\nV max", {}),
-        ("Pressure 15\nMPa", "Pressure 15\nMPa", "压力 15\nkPa", "压力 15\nkPa", {}),
-        ("Tolerance + 0.1 mm", "Tolerance + 0.1 mm", "公差 0.1 mm", "公差 0.1 mm", {}),
-        ("Strength 1,200 MPa, life 300,000 cycles", "Strength 1,200 MPa, life 300,000 cycles", "强度 1.200 MPa，寿命 300,000 次", "强度 1.200 MPa，寿命 300,000 次", {}),
-        ("1,200 MPa", "1,200 MPa", "1.200 MPa", "1.200 MPa", {}),
-        ("300,000 cycles", "300,000 cycles", "300.000 次", "300.000 次", {}),
-        ("温度 \u2212\u00a040 °C", "温度 \u2212\u00a040 °C", "Temperature 40 °C", "Temperature 40 °C", {}),
-        ("温度 \u2212\u202f40 °C", "温度 \u2212\u202f40 °C", "Temperature 40 °C", "Temperature 40 °C", {}),
-        ("扭矩 85 ±5 N·m", "扭矩 85 ±5 N·m", "Torque 58 ±5 N·m", "Torque 58 ±5 N·m", {}),
-        ("警示", "警示", "   ", "   ", {}), ('注意事项<r id="1">危险</r>', '注意事项<r id="1">危险</r>', '<r id="1">\u200b</r>', '<r id="1">\u200b</r>', {}),
-        ("禁止使用 EPDM", '禁止使用 <x id="P1"/>', '<x id="P1"/>', "EPDM", {"P1": "EPDM"}),
-        ("A", '<r id="1"><x id="P1"/></r><x id="P2"/>', '<r id="1"><x id="P2"/></r><x id="P1"/>', "A", {}),
-        ("ACME Chassis", "ACME Chassis", "[[COMPANY_\n1]] 底盘", "[[COMPANY_\n1]] 底盘", {}),
-        ("Length 10 mm", "Length 10 mm", "长度 10 cm", "长度 10 cm", {}),
+        ("电流 <5A", "电流 <5A", "Current >5A", "Current >5A", {}), ("电压 -5V", "电压 -5V", "Voltage 5V", "Voltage 5V", {}),
+        ("Voltage -\n5V", "Voltage -\n5V", "电压 5V", "电压 5V", {}), ("Current 5\nA", "Current 5\nA", "Current 5\nV", "Current 5\nV", {}),
+        ("Current 5\nA max", "Current 5\nA max", "电流 5\nV max", "电流 5\nV max", {}), ("Pressure 15\nMPa", "Pressure 15\nMPa", "压力 15\nkPa", "压力 15\nkPa", {}),
+        ("Tolerance + 0.1 mm", "Tolerance + 0.1 mm", "公差 0.1 mm", "公差 0.1 mm", {}), ("Taper Bore 1:10.", "Taper Bore 1:10.", "锥孔 10:1.", "锥孔 10:1.", {}),
+        ("Taper >=1:10", "Taper >=1:10", "锥度 <=1:10", "锥度 <=1:10", {}), ("Note 1:10 mm", "Note 1:10 mm", "注 1:10 cm", "注 1:10 cm", {}),
+        ("Taper Bore 1:10", "Taper Bore 1:10", "锥孔 1:20", "锥孔 1:20", {}), ("Strength 1,200 MPa, life 300,000 cycles", "Strength 1,200 MPa, life 300,000 cycles", "强度 1.200 MPa，寿命 300,000 次", "强度 1.200 MPa，寿命 300,000 次", {}),
+        ("1,200 MPa", "1,200 MPa", "1.200 MPa", "1.200 MPa", {}), ("300,000 cycles", "300,000 cycles", "300.000 次", "300.000 次", {}),
+        ("温度 \u2212\u00a040 °C", "温度 \u2212\u00a040 °C", "Temperature 40 °C", "Temperature 40 °C", {}), ("温度 \u2212\u202f40 °C", "温度 \u2212\u202f40 °C", "Temperature 40 °C", "Temperature 40 °C", {}),
+        ("扭矩 85 ±5 N·m", "扭矩 85 ±5 N·m", "Torque 58 ±5 N·m", "Torque 58 ±5 N·m", {}), ("警示", "警示", "   ", "   ", {}), ('注意事项<r id="1">危险</r>', '注意事项<r id="1">危险</r>', '<r id="1">\u200b</r>', '<r id="1">\u200b</r>', {}),
+        ("禁止使用 EPDM", '禁止使用 <x id="P1"/>', '<x id="P1"/>', "EPDM", {"P1": "EPDM"}), ("A", '<r id="1"><x id="P1"/></r><x id="P2"/>', '<r id="1"><x id="P2"/></r><x id="P1"/>', "A", {}),
+        ("ACME Chassis", "ACME Chassis", "[[COMPANY_\n1]] 底盘", "[[COMPANY_\n1]] 底盘", {}), ("Length 10 mm", "Length 10 mm", "长度 10 cm", "长度 10 cm", {}),
         ('<x id="P1"/> <= 0,15 mm', '<x id="P1"/> <= 0,15 mm', '<x id="P1"> <= 0.15 mm', 'EPDM <= 0.15 mm', {"P1": "EPDM"}),
-        ('厚度 <r id="1">&lt;5 mm</r>', '厚度 <r id="1">&lt;5 mm</r>', 'Thickness <r id="1"><5 mm</r>', 'Thickness <r id="1"><5 mm</r>', {}),
-        ("Drehmoment 85 ±0,5 N·m", "Drehmoment 85 ±0,5 N·m", "扭矩 85 ±5 N·m", "扭矩 85 ±5 N·m", {}),
-    ):
-        assert run_semantic_qa(s_raw, s_m, t_m, t_r, dnt, [], eng, "zh")["status"] == "failed", f"Expected fail: {s_raw}->{t_r}"
+        ('厚度 <r id="1">&lt;5 mm</r>', '厚度 <r id="1">&lt;5 mm</r>', 'Thickness <r id="1"><5 mm</r>', 'Thickness <r id="1"><5 mm</r>', {}), ("Drehmoment 85 ±0,5 N·m", "Drehmoment 85 ±0,5 N·m", "扭矩 85 ±5 N·m", "扭矩 85 ±5 N·m", {}),
+    ): assert run_semantic_qa(s_raw, s_m, t_m, t_r, dnt, [], eng, "zh")["status"] == "failed", f"Expected fail: {s_raw}->{t_r}"
     for s, t, tl in (
         ("温度 \u2212\u00a040 °C", "Temp -40 °C", "en"), ("720 hrs", "720 小时", "zh"), ("Push-out >= 38.0 kN at 23 °C", "23 °C 压出力 >= 38.0 kN", "zh"),
         ("4,0 mm minimum; human + 2D DataMatrix", "最小 4,0 mm；明码 + 二维码", "zh"), ("Länge 3,750 mm, Toleranz ±0,125 mm, 12,500 mm", "长度 3.750 mm，公差 ±0.125 mm，12.500 mm", "zh"),
         ("Temp -40,5 °C bis +120,5 °C, 85 ±0,5 N·m, 0,125 mm, 0,5~2,5 mm", "温度 -40.5 °C 至 +120.5 °C，85 ±0.5 N·m，0.125 mm，0.5~2.5 mm", "zh"),
-        ("步骤 1,2,3 长度 5 mm", "Steps 1, 2, 3 length 5 mm", "en"), ('厚度 <r id="1">&lt;5 mm</r>', 'Thickness <r id="1">&lt;5 mm</r>', "en"),
-    ):
-        assert run_semantic_qa(s, s, t, t, {}, [], eng, tl)["status"] == "pass", f"Expected pass: {s}->{t}"
+        ("步骤 1,2,3 长度 5 mm", "Steps 1, 2, 3 length 5 mm", "en"), ("Taper Bore 1:10, Scale 1:2", "锥孔 1:10，比例 1:2", "zh"), ('厚度 <r id="1">&lt;5 mm</r>', 'Thickness <r id="1">&lt;5 mm</r>', "en"),
+    ): assert run_semantic_qa(s, s, t, t, {}, [], eng, tl)["status"] == "pass", f"Expected pass: {s}->{t}"
     assert run_semantic_qa("禁止使用 EPDM", '禁止使用 <x id="P1"/>', 'Do not use <x id="P1"/>', "Do not use EPDM", {"P1": "EPDM"}, [], eng)["status"] == "pass"
     assert run_semantic_qa("第一项：长度 1,000 mm，材质 A356-T6", '第一项：长度 1,000 mm，材质 <x id="P1"/>', '1st item: length 1000 mm, material <x id="P1"/>', '1st item: length 1000 mm, material A356-T6', {"P1": "A356-T6"}, [], eng)["status"] == "pass"
     assert run_semantic_qa("EPDM, Q&T, <= 0,15 mm, < 5 mm", '<x id="P1"/>, Q&T, <= 0,15 mm, < 5 mm', '<x id="P1"/> Q&T <= 0.15 mm <5 mm', "EPDM Q&T <= 0.15 mm <5 mm", {"P1": "EPDM"}, [], eng, "zh")["status"] == "pass"
@@ -437,17 +446,12 @@ def _run_self_test(pack_paths: list[Path]) -> int:
     t_full = eng.match_terms("全检及百分百检验") or [{"matched_surface": "全检", "matched_surfaces": ["全检", "百分百检验"], "zh": "全检", "aliases": ["百分百检验"], "en": "100% Inspection", "safe_short": "100% Insp.", "forbidden": [], "mandatory": False}]
     assert run_semantic_qa("全检及百分百检验", "全检及百分百检验", "100% Inspection and 100% Inspection", "100% Inspection and 100% Inspection", {}, t_full, eng)["status"] == "pass"
     assert run_semantic_qa("全检，摆角 ≥28°", "全检，摆角 ≥28°", "100% Inspection, angle ≤28°", "100% Inspection, angle ≤28°", {}, t_full, eng)["status"] == "failed"
-    print("OK glossary_qa self-test passed (v1.4.0 bidirectional + units + dims + EU3 + PasteGuard + Q01..03/P1-09..12 verified)")
-    return 0
-
+    print("OK glossary_qa self-test passed (v1.4.0 bidirectional + units + dims + EU3 + PasteGuard + Q01..03/P1-09..12 verified)"); return 0
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="双向术语匹配与语义 QA 引擎")
-    ap.add_argument("--packs", default="", help="逗号分隔的 JSON 词库路径")
-    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--packs", default="", help="逗号分隔的 JSON 词库路径"); ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     return _run_self_test([Path(p) for p in args.packs.split(",") if p.strip()]) if args.self_test else (ap.print_help() or 0)
 
-
-if __name__ == "__main__":
-    sys.exit(main())
+if __name__ == "__main__": sys.exit(main())

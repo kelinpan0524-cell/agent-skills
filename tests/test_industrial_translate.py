@@ -32,6 +32,7 @@ sys.path.insert(0, str(SCRIPTS))
 import adapter_docx as ad  # noqa: E402
 import adapter_image as ai  # noqa: E402
 import adapter_pdf as apdf  # noqa: E402
+import adapter_pdf_rotated as aprot  # noqa: E402
 import adapter_xlsx as ax  # noqa: E402
 import crop_visuals as cv  # noqa: E402
 import glossary_qa as gqa  # noqa: E402
@@ -1341,7 +1342,9 @@ def _test_v14_upgrades(t: Path, env: dict) -> None:
         # P1-07/08/09(Round1) + Round2-#2: 页级 QA 严拦异常且双向支持术语数字抵消（100% Inspection <-> 全检）
         def _mk_pdf(p: Path, blocks: list[tuple[tuple[float, float, float, float], str]]) -> None:
             d = pymupdf.open(); pg = d.new_page(width=595, height=400)
-            for rect, txt in blocks: pg.insert_htmlbox(pymupdf.Rect(*rect), f"<div style='font-size:11pt;font-family:sans-serif'>{txt}</div>")
+            for rect, txt in blocks:
+                esc = txt.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\n", "<br/>")
+                pg.insert_htmlbox(pymupdf.Rect(*rect), f"<div style='font-size:10.5pt;font-family:sans-serif;line-height:1.15'>{esc}</div>")
             d.save(str(p)); d.close()
 
         aud_src, aud_ok = vdir / "aud_src.pdf", vdir / "aud_ok.pdf"
@@ -1389,6 +1392,170 @@ def _test_v14_upgrades(t: Path, env: dict) -> None:
             _assert_raises(RuntimeError, lambda: apdf.run_babeldoc(aud_src, vdir / "bd_bad", ALL_PACKS, lang_in="en", lang_out="zh"), "run_babeldoc must refuse delivery on QA failure")
         finally:
             apdf._run_cli = orig_run_cli
+
+        # V1.5-升级①: 窄格软换行归一化（ASME\nY14.5-2018 / DIN EN\n10204 3.1 / >= 38.0\nkN / 20-\n30 μm / 并列双栏）放行，真实篡改全拦
+        sw_src, sw_tgt = vdir / "softwrap_src.pdf", vdir / "softwrap_tgt.pdf"
+        _mk_pdf(sw_src, [
+            ((20, 42, 180, 62), "Surface Finish 20-30 μm"),
+            ((360, 40, 540, 60), "Plate thickness 3,5 mm"),
+            ((20, 90, 130, 140), "Per ASME\nY14.5-2018"),
+            ((160, 90, 270, 140), "Check ASME Y14.5-\n2018"),
+            ((20, 160, 90, 174), "DIN EN"),
+            ((20, 176, 95, 190), "10204 3.1"),
+            ((220, 161, 340, 176), "Column 3 Notes"),
+            ((20, 210, 120, 250), "Push-out >= 38.0\nkN"),
+            ((160, 210, 260, 250), "Coating 20-\n30 μm, 720 hrs"),
+            ((300, 210, 420, 250), "100% Inspection"),
+        ])
+        _mk_pdf(sw_tgt, [
+            ((20, 40, 220, 62), "表面处理 20-30 μm"),
+            ((360, 42, 540, 62), "加强板厚度 3,5 mm"),
+            ((20, 90, 130, 140), "按 ASME Y14.5-2018"),
+            ((160, 90, 270, 140), "核验 ASME\nY14.5-2018"),
+            ((20, 160, 130, 190), "DIN EN 10204 3.1"),
+            ((220, 161, 340, 176), "第 3 列说明"),
+            ((20, 210, 120, 250), "压出力 >=\n38.0 kN"),
+            ((160, 210, 260, 260), "涂层 20-30\nμm，720\n小时"),
+            ((300, 210, 420, 260), "全\n检"),
+        ])
+        sw_ok = gqa.audit_translated_pdf_pages(sw_src, sw_tgt, eng)
+        assert sw_ok["status"] == "pass" and sw_ok["total_blockers"] == 0, f"Soft-wrap QA false positive: {sw_ok}"
+
+        for tag, s_blks, t_blks, exp_sub in (
+            ("year_tamper", [((40, 40, 200, 90), "Per ASME\nY14.5-2018")], [((40, 40, 200, 90), "按 ASME\nY14.5-2009")], "dnt_mismatch"),
+            ("unit_tamper", [((40, 40, 200, 90), "Force >= 38.0\nkN")], [((40, 40, 200, 90), "力 >= 38.0\nN")], "tech_quant_mismatch"),
+            ("en_thousand", [((40, 40, 260, 90), "Strength 1,200 MPa")], [((40, 40, 260, 90), "强度 1.200 MPa")], "tech_quant_mismatch"),
+            ("sign_drop", [((40, 40, 200, 90), "Voltage -\n5V")], [((40, 40, 200, 90), "电压 5V")], "tech_quant_mismatch"),
+            ("pg_leak", [((40, 40, 260, 90), "ACME Chassis 10 mm")], [((40, 40, 260, 90), "[[COMPANY_\n1]] 底盘 10 mm")], "pasteguard_placeholder_leaked"),
+            ("ratio_tamper", [((40, 40, 260, 90), "Taper Bore 1:10")], [((40, 40, 260, 90), "锥孔 1:20")], "tech_quant_mismatch"),
+            ("ratio_invert", [((40, 40, 260, 90), "Taper Bore 1:10")], [((40, 40, 260, 90), "锥孔 10:1")], "tech_quant_mismatch"),
+        ):
+            sp_f, tp_f = vdir / f"sw_{tag}_s.pdf", vdir / f"sw_{tag}_t.pdf"
+            _mk_pdf(sp_f, s_blks); _mk_pdf(tp_f, t_blks)
+            r_f = gqa.audit_translated_pdf_pages(sp_f, tp_f, eng)
+            assert r_f["status"] == "failed" and any(exp_sub in b for b in r_f["page_reports"][0]["blockers"]), f"Soft-wrap tamper {tag} escaped: {r_f}"
+
+        # V1.5-Codex-P1-#1: 双栏常规行距 (40,50)/(40,69) 与紧凑行距 10pt/11pt (40,50)/(40,61) + 右栏 (240,46) 先同栏合并再跨栏排序（6 组对抗全拦）
+        def _mk_twocol(p: Path, items_xy: list[tuple[float, float, str]]) -> None:
+            d = pymupdf.open(); pg = d.new_page(width=500, height=300)
+            for x, y, txt in items_xy: pg.insert_text((x, y), txt, fontsize=10)
+            d.save(str(p)); d.close()
+        for y2 in (69, 61):
+            for tag, s_xy, t_xy, exp_sub in (
+                (f"2c_unit_{y2}", [(40, 50, "Current 5"), (240, 46, "Tolerance:"), (40, y2, "A")], [(40, 50, "Current 5"), (240, 46, "Tolerance:"), (40, y2, "V")], "tech_quant_mismatch"),
+                (f"2c_sign_{y2}", [(40, 50, "Voltage -"), (240, 46, "Tolerance:"), (40, y2, "5 V")], [(40, 50, "Voltage"), (240, 46, "Tolerance:"), (40, y2, "5 V")], "tech_quant_mismatch"),
+                (f"2c_pg_{y2}", [(40, 50, "Company 1"), (240, 46, "Tolerance:")], [(40, 50, "[[COMPANY_"), (240, 46, "Tolerance:"), (40, y2, "1]]")], "pasteguard_placeholder_leaked"),
+            ):
+                s2c, t2c = vdir / f"{tag}_s.pdf", vdir / f"{tag}_t.pdf"
+                _mk_twocol(s2c, s_xy); _mk_twocol(t2c, t_xy)
+                r2c = gqa.audit_translated_pdf_pages(s2c, t2c, eng)
+                assert r2c["status"] == "failed" and any(exp_sub in b for b in r2c["page_reports"][0]["blockers"]), f"Two-col {tag} escaped: {r2c}"
+
+        # V1.5-Codex-P1-#2: 指定 pages 越界或过滤后 0 页必须显式 failed（绝不 0 页返回 pass）
+        for bad_pages in ([2], [1, 2], []):
+            r_oob = gqa.audit_translated_pdf_pages(aud_src, aud_ok, eng, pages=bad_pages)
+            assert r_oob["status"] == "failed" and r_oob["pages_checked"] == 0 and r_oob["total_blockers"] >= 1, f"Out-of-range pages={bad_pages} must fail: {r_oob}"
+
+        # V1.5-Codex-P1-#4: 锥度/比例 1:10 块级放行 + 句末句点/比较符/后接单位边界严格拦截
+        assert gqa.run_semantic_qa("Taper Bore 1:10., Scale >=1:2", "Taper Bore 1:10., Scale >=1:2", "锥孔 1:10.，比例 ≥1:2", "锥孔 1:10.，比例 ≥1:2", {}, [], eng, "zh")["status"] == "pass"
+        for src_rt, bad_rt in (
+            ("Taper Bore 1:10", "锥孔 1:20"), ("Taper Bore 1:10", "锥孔 10:1"),
+            ("Taper Bore 1:10.", "锥孔 10:1."), ("Taper >=1:10", "锥度 <=1:10"),
+            ("Note 1:10 mm", "注 1:10 cm"),
+        ):
+            assert gqa.run_semantic_qa(src_rt, src_rt, bad_rt, bad_rt, {}, [], eng, "zh")["status"] == "failed", f"Ratio boundary escaped: {src_rt} -> {bad_rt}"
+
+        # V1.5-升级②: 90°/270° 旋转 CAD 矢量标注提取、QA 拦篡改、源指纹与实时原文防旧贴新、零白膏药回填及旋转页兼容
+        rcad_src = vdir / "rot_cad_src.pdf"
+        rd = pymupdf.open()
+        rd.new_page(width=600, height=420); rd.new_page(width=600, height=420)
+        rp0, rp1 = rd[0], rd[1]
+        rp0.draw_rect(pymupdf.Rect(160, 80, 440, 340), color=(0.1, 0.1, 0.1), width=1.2)
+        rp0.draw_line((160, 210), (440, 210), color=(0.2, 0.2, 0.2), width=0.8)
+        rp0.draw_line((300, 80), (300, 340), color=(0.2, 0.2, 0.2), width=0.8)
+        rp0.insert_text((240, 50), "Section A-A", fontsize=11, color=(0, 0, 0))
+        rp0.insert_text((90, 320), "Ball Joint Pin A356-T6", fontsize=10, color=(0.784, 0.063, 0.180), rotate=90)
+        rp0.insert_text((130, 310), "Taper Bore 1:10", fontsize=10, color=(0, 0, 0), rotate=90)
+        rp0.insert_text((480, 110), "Mounting Span 142,8 mm", fontsize=10, color=(0.114, 0.306, 0.847), rotate=270)
+        rp0.insert_text((520, 300), "285.0 ±5", fontsize=10, color=(0, 0, 0), rotate=90)
+        rp0.insert_text((555, 300), "已译竖排标注", fontsize=10, fontname="china-s", color=(0, 0, 0), rotate=90)
+        rp0.insert_link({"kind": pymupdf.LINK_GOTO, "from": pymupdf.Rect(20, 20, 80, 40), "page": 1})
+        keep_r = rp0.add_redact_annot(pymupdf.Rect(20, 360, 100, 390), fill=(1, 1, 1))
+        keep_r.set_info(title="keep_rot_redact")
+        rp1.insert_text((40, 60), "Page 2 Ref", fontsize=10)
+        rd.set_toc([[1, "CAD Sheet 1", 1], [1, "Ref Sheet 2", 2]])
+        drawings_before = len(rp0.get_drawings())
+        rd.save(str(rcad_src)); rd.close()
+
+        rot_items = aprot.extract_rotated_cad_items(rcad_src, eng, target_lang="zh")
+        assert len(rot_items) == 3 and all(it.get("source_sha256") for it in rot_items), f"Expected 3 rotated CAD items with sha256: {rot_items}"
+        by_src = {it["src_text"]: it for it in rot_items}
+        assert by_src["Ball Joint Pin A356-T6"]["angle"] == 90 and by_src["Ball Joint Pin A356-T6"]["color"] == "#c8102e"
+        assert "A356-T6" in by_src["Ball Joint Pin A356-T6"]["dnt_map"].values()
+        assert any(t["zh"] == "球头销" for t in by_src["Ball Joint Pin A356-T6"]["matched_terms"])
+        assert by_src["Taper Bore 1:10"]["angle"] == 90
+        assert by_src["Mounting Span 142,8 mm"]["angle"] == 270 and by_src["Mounting Span 142,8 mm"]["color"] == "#1d4ed8"
+
+        # P0-01 不可覆写原件 + QA 拦截篡改（含锥度 1:10->1:20/10:1 与省略 dnt_map 的精简字典）
+        _assert_raises(RuntimeError, lambda: aprot.apply_rotated_cad_translations(rcad_src, [], rcad_src, eng), "rotated apply must reject overwriting source")
+        bad_rot_out = vdir / "rot_cad_bad.pdf"
+        bad_res = aprot.apply_rotated_cad_translations(rcad_src, [
+            {**by_src["Mounting Span 142,8 mm"], "tgt_text": "安装跨距 148,2 mm", "tgt_masked": "安装跨距 148,2 mm"},
+            {"id": "simple_dnt", "page": 1, "bbox": by_src["Ball Joint Pin A356-T6"]["bbox"], "angle": 90, "src_text": "Ball Joint Pin A356-T6", "tgt_text": "球头销 A356-T4"},
+            {**by_src["Taper Bore 1:10"], "tgt_text": "锥孔 1:20", "tgt_masked": "锥孔 1:20"},
+            {**by_src["Taper Bore 1:10"], "id": "ratio_inv", "tgt_text": "锥孔 10:1", "tgt_masked": "锥孔 10:1"},
+        ], bad_rot_out, eng, target_lang="zh")
+        assert bad_res["applied"] == 0 and len(bad_res["rejected_qa"]) == 4, f"Tampered rotated items must be rejected: {bad_res}"
+
+        # V1.5-Codex-P1-#3: 旧版图纸 JSON 回填新版同位图纸（有 sha256 抛错；去 sha256 按实时原文拒收入 rejected_stale）
+        rcad_v2 = vdir / "rot_cad_v2.pdf"
+        rd2 = pymupdf.open(); r2p = rd2.new_page(width=600, height=420)
+        r2p.insert_text((480, 110), "Mounting Span 172,8 mm", fontsize=10, color=(0.114, 0.306, 0.847), rotate=270)
+        rd2.save(str(rcad_v2)); rd2.close()
+        old_item_with_sha = {**by_src["Mounting Span 142,8 mm"], "tgt_text": "安装跨距 142,8 mm", "tgt_masked": "安装跨距 142,8 mm"}
+        _assert_raises(RuntimeError, lambda: aprot.apply_rotated_cad_translations(rcad_v2, [old_item_with_sha], vdir / "stale_sha_out.pdf", eng), "Stale source_sha256 must raise")
+        old_item_no_sha = {k: v for k, v in old_item_with_sha.items() if k != "source_sha256"}
+        stale_res = aprot.apply_rotated_cad_translations(rcad_v2, [old_item_no_sha], vdir / "stale_live_out.pdf", eng)
+        assert stale_res["applied"] == 0 and len(stale_res["rejected_stale"]) == 1, f"Stale stripped-sha item must be rejected: {stale_res}"
+        with pymupdf.open(str(vdir / "stale_live_out.pdf")) as schk:
+            assert "172,8 mm" in schk[0].get_text("text") and "142,8" not in schk[0].get_text("text")
+
+        # 正常透明回填 + 回读校验 CAD 线段/原有涂黑批注/链接/书签/竖排方向
+        tr_map = {"Ball Joint Pin A356-T6": "球头销 A356-T6", "Taper Bore 1:10": "锥孔 1:10", "Mounting Span 142,8 mm": "安装跨距 142,8 mm"}
+        good_items = []
+        for it in rot_items:
+            t_txt = tr_map[it["src_text"]]; t_m = t_txt
+            for k, v in sorted(it["dnt_map"].items(), key=lambda kv: len(kv[1]), reverse=True): t_m = t_m.replace(v, f'<x id="{k}"/>', 1)
+            good_items.append({**it, "tgt_text": t_txt, "tgt_masked": t_m})
+        rcad_out = vdir / "rot_cad_out.pdf"
+        r_rot = aprot.apply_rotated_cad_translations(rcad_src, good_items, rcad_out, eng, target_lang="zh")
+        assert r_rot["applied"] == 3 and not r_rot["rejected_qa"] and r_rot["links_after"] == 1 and r_rot["toc_after"] == 2, f"Rotated apply failed: {r_rot}"
+        with pymupdf.open(str(rcad_out)) as rchk:
+            cp0 = rchk[0]
+            assert len(cp0.get_drawings()) == drawings_before, f"CAD vector drawings altered: {len(cp0.get_drawings())} vs {drawings_before}"
+            red_titles = [a.info.get("title") for a in (cp0.annots() or []) if a.type and a.type[0] == pymupdf.PDF_ANNOT_REDACT]
+            assert "keep_rot_redact" in red_titles, f"Pre-existing redact lost: {red_titles}"
+            all_txt = cp0.get_text("text")
+            for keep_s in ("Section A-A", "285.0", "已译竖排标注"): assert keep_s in all_txt
+            line_dirs = {("".join(s["text"] for s in ln["spans"]).strip()): ln["dir"] for b in cp0.get_text("dict")["blocks"] if b.get("type") == 0 for ln in b.get("lines", [])}
+            assert any("球头销" in k and d[1] < -0.85 for k, d in line_dirs.items()), f"90deg Chinese missing: {line_dirs}"
+            assert any("锥孔" in k and d[1] < -0.85 for k, d in line_dirs.items()), f"90deg Taper missing: {line_dirs}"
+            assert any("安装跨距" in k and d[1] > 0.85 for k, d in line_dirs.items()), f"270deg Chinese missing: {line_dirs}"
+
+        # 旋转页 (page.rotation=90) 视觉竖排提取与回填方向校验
+        rpage_src, rpage_out = vdir / "rot_page90_src.pdf", vdir / "rot_page90_out.pdf"
+        rpd = pymupdf.open(); rpp = rpd.new_page(width=420, height=600); rpp.set_rotation(90)
+        rpp.insert_text((100, 120), "Visually Horizontal", fontsize=10, rotate=90)   # visual_dir=(1,0) -> NOT vertical
+        rpp.insert_text((260, 220), "Taper Bore 1:10", fontsize=10, rotate=180)      # visual_dir=(0,-1) -> visual 90deg!
+        rpd.save(str(rpage_src)); rpd.close()
+        rp_items = aprot.extract_rotated_cad_items(rpage_src, eng, target_lang="zh")
+        assert len(rp_items) == 1 and rp_items[0]["src_text"] == "Taper Bore 1:10" and rp_items[0]["angle"] == 90, f"Rotated page extract error: {rp_items}"
+        rp_res = aprot.apply_rotated_cad_translations(rpage_src, [{**rp_items[0], "tgt_text": "锥孔 1:10", "tgt_masked": "锥孔 1:10"}], rpage_out, eng, target_lang="zh")
+        assert rp_res["applied"] == 1
+        with pymupdf.open(str(rpage_out)) as rpchk:
+            pgc = rpchk[0]; rm = pgc.rotation_matrix
+            vdirs = [(("".join(s["text"] for s in ln["spans"]).strip()), rm.b * ln["dir"][0] + rm.d * ln["dir"][1]) for b in pgc.get_text("dict")["blocks"] if b.get("type") == 0 for ln in b.get("lines", [])]
+            assert any("锥孔" in k and vdy < -0.85 for k, vdy in vdirs), f"Rotated page visual 90deg writeback wrong: {vdirs}"
 
     # 5. render_preserve_layout.py: 自动横向 A4 + 安全 #rrggbb 字色与加粗透传 + table_cell 防腰斩
     land_img = vdir / "land_scan.png"

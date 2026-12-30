@@ -1841,7 +1841,7 @@ def run_scenario_5_large_pdf_api_qa(work_dir: Path, env: dict) -> dict:
 def run_scenario_6_budgets_and_packs() -> dict:
     budgets = {
         "adapter_docx.py": 480, "adapter_xlsx.py": 500, "adapter_pdf.py": 460,
-        "manifest.py": 460, "glossary_qa.py": 460, "translate_api.py": 460,
+        "adapter_pdf_rotated.py": 180, "manifest.py": 460, "glossary_qa.py": 460, "translate_api.py": 460,
         "adapter_image.py": 420, "render_beautify.py": 400, "probe.py": 340,
         "crop_visuals.py": 420, "render_bilingual_doc.py": 460,
         "render_preserve_layout.py": 460, "generate_mode_preview.py": 450,

@@ -107,9 +107,11 @@ bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_xlsx.py" exp
 # Word：lxml 手术回填（保 mc:Ignorable/媒体/域/超链接/书签 + 1-to-1 同步 Fallback + 可选 LibreOffice 验真）
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_docx.py" apply <输入.docx> --db work/docx.sqlite --out work/out.docx --verify-libreoffice
 
-# PDF 原样直翻与混合扫描页拼单本（零白膏药回填 / 本机免 PyTorch BabelDOC / 无损替换扫描页）：
+# PDF 原样直翻、旋转 CAD 标注补译与混合扫描页拼单本（零白膏药回填 / 本机免 PyTorch BabelDOC / 90°·270° 旋转补译 / 无损替换扫描页）：
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_pdf.py" apply <输入.pdf> --db work/pdf.sqlite --out work/out.pdf --overflow-html work/overflow.html
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_pdf.py" run-babeldoc <输入.pdf> --out-dir work/babeldoc --packs "$PACKS" --lang-in en --lang-out zh
+bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_pdf_rotated.py" extract-rotated work/babeldoc/out.pdf --out work/rot.json --packs "$PACKS" --target-lang zh
+bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_pdf_rotated.py" apply-rotated work/babeldoc/out.pdf --items work/rot_zh.json --out work/out_rot.pdf --packs "$PACKS" --target-lang zh
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_pdf.py" splice-pages work/out.pdf --replace 17=work/p17_preserve.pdf --out work/final_merged.pdf
 
 # 扫描件样式 1（左原图+右中文对开，速度/大批量效率最高）与样式 2（原版式保护，单页最像原件）：
