@@ -8,7 +8,7 @@
 """
 from __future__ import annotations
 
-import argparse, base64, html, io, json, statistics, sys, tempfile
+import argparse, base64, html, io, json, re, statistics, sys, tempfile
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +19,7 @@ import manifest as mf  # noqa: E402
 import probe as pr  # noqa: E402
 import render_beautify as rb  # noqa: E402
 
+SAFE_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 KIND_BADGES = {
     "dense_table": "数值表 · 原图保真",
     "material_table": "材料表 · 原图保真",
@@ -205,6 +206,7 @@ def render_preserve_layout(
 
     page_nums = sorted({int(p.get("page") or 1) for p in pages_spec})
     page_assets = _load_source_pages(source_path, page_nums, dpi=dpi)
+    is_landscape = any((pa["pt_w"] > pa["pt_h"] if pa["pt_w"] > 0 and pa["pt_h"] > 0 else pa["w"] > pa["h"]) for pa in page_assets.values())
 
     stats = {
         "pages_rendered": len(pages_spec), "text_regions_total": 0, "inplace_applied": 0,
@@ -288,11 +290,14 @@ def render_preserve_layout(
             assert not any(_boxes_overlap(nb, pb) for pb, _ in prot_boxes)
             stats["inplace_applied"] += 1
             align = str(tr.get("align") or ("center" if role == "table_header" else "left")).strip().lower()
-            start_pt = float(tr.get("font_pt") or (13.0 if role == "heading" else (8.8 if role == "table_header" else 10.0)))
-            min_pt = float(tr.get("min_pt") or (8.5 if role == "heading" else (6.5 if role == "table_header" else 7.2)))
+            start_pt = float(tr.get("font_pt") or (13.0 if role == "heading" else (8.8 if role == "table_header" else (8.2 if role == "table_cell" else 10.0))))
+            min_pt = float(tr.get("min_pt") or (8.5 if role == "heading" else (5.2 if role == "table_header" else (4.8 if role == "table_cell" else 6.0))))
+            color_raw = str(tr.get("color") or "").strip()
+            color_css = f"color:{color_raw};" if SAFE_HEX_COLOR_RE.fullmatch(color_raw) else ""
+            bold_css = ("font-weight:700;" if tr["bold"] else "font-weight:400;") if tr.get("bold") is not None else ""
             style = (
                 f"left:{nb[0]*100:.3f}%;top:{nb[1]*100:.3f}%;width:{(nb[2]-nb[0])*100:.3f}%;height:{(nb[3]-nb[1])*100:.3f}%;"
-                f"background:{bg_css};"
+                f"background:{bg_css};{color_css}{bold_css}"
             )
             cls = f"ov-text role-{html.escape(role)} align-{html.escape(align)}"
             text_overlays.append(
@@ -360,7 +365,8 @@ def render_preserve_layout(
     tpl = (SKILL_DIR / "templates" / "preserve_layout.html").read_text(encoding="utf-8")
     for k, v in {
         "{{HTML_LANG}}": html.escape(tgt_lang), "{{THEME}}": html.escape(theme), "{{MODE}}": html.escape(mode),
-        "{{PAGE_SIZE}}": "A4 landscape" if mode == "spread" else "A4 portrait",
+        "{{ORIENT}}": "landscape" if is_landscape else "portrait",
+        "{{PAGE_SIZE}}": "A4 landscape" if (mode == "spread" or is_landscape) else "A4 portrait",
         "{{TITLE}}": html.escape(doc_title),
         "{{PAGES_HTML}}": "".join(pages_html).replace("{{COVERAGE_FOOTER_HTML}}", cov_footer_html),
     }.items():
@@ -386,7 +392,7 @@ def render_preserve_layout(
                 raise RuntimeError(f"Chrome 渲染原版式保护 PDF 失败：{err[:240]}")
             png_ok = rb._pdf_preview_png(out_path, png_out)
             if not png_ok:
-                win = "1400,990" if mode == "spread" else "1000,1414"
+                win = "1400,990" if (mode == "spread" or is_landscape) else "1000,1414"
                 png_ok, _ = rb._run_cmd_atomic(
                     lambda tp: [chrome, "--headless=new", "--disable-gpu", "--no-sandbox", "--hide-scrollbars",
                                 "--force-device-scale-factor=2", f"--window-size={win}", "--virtual-time-budget=2500",

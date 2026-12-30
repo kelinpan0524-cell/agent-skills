@@ -37,7 +37,7 @@ MOCK_LEXICON = [
     ("硬度", "Hardness"), ("装配", "Assembly"), ("检查", "Inspection"), ("要求", "Requirement"),
     ("标准", "Standard"), ("备注", "Remarks"), ("型号", "Model"), ("数量", "Qty"), ("规格", "Spec"),
     ("测试", "Test"), ("说明", "Note"), ("公差", "Tolerance"), ("目录", "Contents"), ("章节", "Section"),
-    ("正文", "Body"), ("表格", "Table"), ("图示", "Figure"), ("及", " and "), ("与", " and "), ("件", "Pcs"),
+    ("正文", "Body"), ("表格", "Table"), ("图示", "Figure"), ("次循环", "cycles"), ("及", " and "), ("与", " and "), ("件", "Pcs"),
     ("套", "Set"), ("的", " "), ("为", " is "), ("不得", " must not "), ("应", " shall "), ("见", " see "),
 ]
 PUNCT_MAP = str.maketrans({"，": ", ", "。": ". ", "：": ": ", "；": "; ", "（": " (", "）": ") ", "、": ", ", "“": "\"", "”": "\""})

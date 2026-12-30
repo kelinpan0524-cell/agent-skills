@@ -176,7 +176,7 @@ def extract_image(image_path: Path, db_path: Path, pack_paths: list[Path], targe
             role = "locked_dimension_or_code" if locked else ("image_overlap_danger" if bg["overlap_danger"] else "image_clean_text")
             locator, item_id = f"{image_path.name}#b{idx:03d}[{x1},{y1},{x2},{y2}]", f"{image_path.name}#b{idx:03d}"
             src_masked, dnt_map = engine.mask_dnt(norm_text) if trans else (norm_text, {})
-            matched, ckey = (engine.match_terms(norm_text) if trans else []), mf.make_cache_key(norm_text, target_lang, "image_callout", role, engine.version_tag)
+            matched, ckey = (engine.match_terms(norm_text, target_lang=target_lang) if trans else []), mf.make_cache_key(norm_text, target_lang, "image_callout", role, engine.version_tag)
             conn.execute(
                 "INSERT INTO items(item_id,file_path,file_hash,locator,header_context,column_role,src_text,src_masked,"
                 "dnt_map_json,matched_terms_json,translatable,preserve_reason,cache_key,glossary_version,status,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "

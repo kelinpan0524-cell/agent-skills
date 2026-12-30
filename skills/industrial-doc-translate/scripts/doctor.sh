@@ -92,7 +92,7 @@ if target.is_file():
 merged = list(dict.fromkeys(existing + new_comps)) if preset != "minimal" else []
 payload = {
     "schema_version": 1,
-    "skill_version": "1.3.0",
+    "skill_version": "1.4.0",
     "preset": preset,
     "os": platform.system().lower(),
     "components": merged,

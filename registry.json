@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-23",
+  "updated": "2026-12-30",
   "skills": [
     {
       "name": "contract-redact",
@@ -18,7 +18,8 @@
     },
     {
       "name": "industrial-doc-translate",
-      "description": "细分行业通用多格式翻译：面向汽配与制造业术语，电子件默认原件格式直翻；扫描件/双语版提供「原版式保护」与「图文重排」双模式（图与密集数值表均保原图防改错），支持先看对比预览再选型。",
+      "version": "1.4.0",
+      "description": "细分行业通用多格式翻译：面向汽配与制造业术语，开工前先问排版方式并讲清区别；电子件默认原件格式直翻（支持免 PyTorch 的 BabelDOC 与混合扫描页分流拼单本），扫描件/双语版保原图防改错。",
       "platforms": [
         "macos",
         "linux",

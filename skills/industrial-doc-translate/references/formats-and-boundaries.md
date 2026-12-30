@@ -24,8 +24,11 @@
 
 ## 三、PDF（`adapter_pdf.py`）
 
-- **全局第一默认：可编辑电子版 PDF 优先原件格式直翻**（只切任务、不物理拆页）：凡含可选文字层的电子版 PDF（含图文电子版），只要能原位翻，默认优先使用 `adapter_pdf.py apply`（副本试排保护邻行）或 `run-babeldoc`（`pdf2zh_next` 多栏直翻）保持原版面、插图、链接与 TOC 并子集化字体；大页数可先用 `--pages preview-risk` 抽样试翻 3 页。
-- **副本试排与邻行保护闸门**：`apply` 保护与链接 `rect`、插图 `bbox` 或**任何其他未选中文字块/字符 bbox** 相交的区域（杜绝密表误擦邻行锁定数字）；先在临时空白页试排 `insert_htmlbox` 校验 `spare_height >= 0`、`scale >= 0.55`、`>= 5.0pt`，通过才采样底色回填，否则保留原文并写入 `--overflow-html`；写后重新抽字复核所有 `translatable=0` 锁定数字/件号 100% 存活。
+- **全页体检与混合扫描页分流拼单本（v1.4.0）**：`probe.py` 对 `<= 150` 页 PDF 做全页扫描，输出 `needs_ocr_pages`、`landscape_pages`、`vector_text_pages`。遇到**电子文字页 + 局部纯图/扫描页**（如 17 页规范仅第 17 页纯图）时，电子页走 BabelDOC 或 `apply` 原位直翻，扫描页走视觉识图 + `render_preserve_layout.py`，最后用 `adapter_pdf.py splice-pages` 按 1-based 原页号无损替换拼成单本 PDF（强验页数一致与原子落盘）。
+- **本机免 PyTorch BabelDOC 路线 vs 豆包云电脑 0MB 轻装路线**：
+  - **本机 BabelDOC（`run-babeldoc`）**：调用 `pdf2zh_next`（免 PyTorch），默认透传 `--openaicompatible`、`--no-dual`、`--ignore-cache`（防全局 `cache.v1.db` 跨客户串密）、`--translate-table-text`、`--no-auto-extract-glossary`、`--min-text-length 2`、`--pool-max-workers 4`、`--primary-font-family sans-serif`、`--watermark-output-mode no_watermark` 及双向导出词表 CSV（绝不传 `--ocr-workaround`）；译后调用 `glossary_qa.audit_translated_pdf_pages` 做页级数字/公差/标准号与零 `[[...]]` 脱敏占位符体检。
+  - **豆包云电脑 0MB 轻装高成功率路线**：零额外依赖安装（`minimal`），走豆包原生多模态识图 + 5 套双向工业词库 + `render_preserve_layout.py` / `render_bilingual_doc.py` 交付。
+- **副本试排、零白膏药与按框锁定校验**：`apply` 采用 `add_redact_annot(orig_rect, fill=False)` 零白膏药擦除（完好保留表格框线/底色/CAD 线；照片叠字默认 `image_protected` 保护，传 `--allow-image-overlay` 可透明直写）；保护与链接、插图或邻近文字/字符相交的区域；先空白页试排 `insert_htmlbox` 校验 `spare_height >= 0`、`scale >= 0.55`、`>= 5.0pt`，写后逐锁定块按原始 `bbox` 裁切区复核全部 `translatable=0` 锁定数字/件号 100% 存活（根治单字行号全页计数误杀）。
 - **标配：图文双语重排版（扫描件 PDF、要交付双语版、或原位过密塞不下时默认）**：
   - 扫描页（`needs_ocr`）、不可原位改字的图纸 PDF，或明确要求输出**中英/多语种双语版**时，**默认优先交给豆包/宿主多模态视觉模型结合 5 套工业词库读取与翻译**（本地 RapidOCR 仅作纯离线可选兜底），正文按标题层级、段落、列表与警示框重新排版，并由 `crop_visuals.py` + `render_bilingual_doc.py` 交付精排双语 PDF 与离线 HTML。
   - **三类原件视觉块无损裁切策略（`crop_visuals.py`）**：
@@ -50,7 +53,8 @@
 ## 五、扫描件双模式（原版式保护 / 图文重排）与逐条审查引擎
 
 1. **扫描件原版式保护模式（`render_preserve_layout.py` + `templates/preserve_layout.html`）**：
-   - 以原件扫描页为底纸，白底/纯色宽松正文、纯文字表头格（`role: "table_header"`，内采样主导底色并居中加粗保留表格框线）、栏标题与图注均采用矢量文字原位替换（可复制可搜索，支持 `highlight: true` 保留修订黄底高亮）；仅将**数值数据行、工程线条剖面区、材料表数据区**划入 `protected_regions` 像素一刀不动。表头均原位翻完时页底不挂大块解释卡，仅按需作极简补充；大批量或老旧发灰件可传 `--mode spread` 切为左原图+右中文对开页。
+   - **自动横向纸张 + 字色加粗透传 + 防腰斩**：按原页宽高自动切换 `@page { size: A4 landscape; }` 及匹配 `--canvas-max-h`（横向有导读 `155mm` / 无导读 `184mm`），终结横向图纸被压成竖版 A4；支持透传安全 `#rrggbb` 字色（`color`）与加粗（`bold`）保住红字修订与蓝字标注；`table_cell` 默认常规左对齐、紧凑行高 `1.1`、JS `0.25pt` 细步缩字可下探至 `4.8pt` 并垂直居中，彻底消除窄表单元格腰斩截断。
+   - 以原件扫描页为底纸，白底/纯色宽松正文、纯文字表头格（`role: "table_header"`）、栏标题与图注均采用矢量文字原位替换（支持 `highlight: true` 保留修订黄底高亮）；仅将**数值数据行、工程线条剖面区、材料表数据区**划入 `protected_regions` 像素一刀不动。大批量或老旧发灰件可传 `--mode spread` 切为左原图+右中文对开页。
    - 硬门禁：受保护区与任意原位文字框重叠检测 `protected_overlaps == 0`（相交自动外置拒贴；默认隐藏保护虚线框保持纯净原件视觉，需可视化核验边界可加 `--show-protected-frames`）；复杂底纹（边界标准差超阈值）自动外置防贴膏药；QA `failed` 项拒贴原图并红标 `[QA FAILED]`。
 2. **图文双语 / 纯中文重排版（`render_bilingual_doc.py` + `templates/bilingual_doc.html`）**：
    - 面向**中英 / 多语种双语版**或希望摆脱老旧扫描底纹的正式阅读交付：按标题（自动生成目录）、段落、列表、警示框与轻量表重排正文（`stacked` 上下双语 / `side-by-side` 左右双语 / `monolingual` 纯中文）；工程图、示意图、标识及密集数值表通过 `assets_manifest.json` 无损 base64 内联嵌入原位（零裂图、离线单文件可看）。

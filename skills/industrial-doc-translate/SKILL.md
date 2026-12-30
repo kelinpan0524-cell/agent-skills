@@ -1,14 +1,14 @@
 ---
 name: industrial-doc-translate
-description: 细分行业通用多格式翻译：面向汽配与制造业术语，电子件默认原件格式直翻；扫描件/双语版提供「原版式保护」与「图文重排」双模式（图与密集数值表均保原图防改错），支持先看对比预览再选型。
-version: 1.3.0
+description: 细分行业通用多格式翻译：面向汽配与制造业术语，开工前先问排版方式并讲清区别；电子件默认原件格式直翻（支持免 PyTorch 的 BabelDOC 与混合扫描页分流拼单本），扫描件/双语版保原图防改错。
+version: 1.4.0
 author: Kelin Pan (kelinpan0524-cell), Antigravity
 license: MIT
 platforms: [macos, linux, windows]
 metadata:
-  version: "1.3.0"
+  version: "1.4.0"
   display_name: 禾田多格式与图纸翻译
-  display_description: 面向汽配与制造业的中/英/德/西/俄五语多格式翻译（内置 250 条工业词库）。可编辑 Word/Excel/电子版 PDF 默认优先原件格式直翻；扫描件、图片与双语版提供「原版式保护模式（正文原位换译文、图表原像素不动）」与「图文重排版（正文清爽重排 + 图表无损裁切嵌入）」双选，支持先看对比案例或 1 页试翻预览再拍板，零 PyTorch 依赖。
+  display_description: 面向汽配与制造业的中/英/德/西/俄五语多格式翻译（内置 250 条双向工业词库，支持中→英与英→中双向匹配）。开工前先做全页体检并问清排版方式：电子件默认原件格式直翻（本机支持免 PyTorch 的 BabelDOC 原位直翻，混合扫描页支持逐页分流后无损拼单本）；扫描件、图片与双语版在豆包云电脑 0MB 轻装即可高成功率交付「原版式保护（自动横向 A4、保红蓝字色、图表像素不动）」与「图文重排」双模式。
   hermes:
     tags: [翻译, 制造业, 汽配, 术语, 多格式, Excel, PDF, Word, 图片]
     related_skills: []
@@ -37,12 +37,12 @@ bash "$SKILL_DIR/scripts/doctor.sh" --first-run-check
 
 2. **首次使用按环境弹出“可选组件菜单”让用户勾选**（当 `is_first_run: true` 时，**先问用户再装，绝不静默下载大包**；选完写入 `.setup_profile.json`，后续不再打扰）：
    - **视觉识别默认优先走豆包/宿主多模态模型**：工程图纸、外文图片、扫描版 PDF 及复杂扫描合并表，**默认直接交给豆包多模态或当前宿主视觉模型识别并结合 5 套工业词库翻译**，无需在本地安装 PyTorch、Docling 或重型本地 OCR，免去跨平台兼容坑且识别更准。
-   - **豆包云电脑 / 受限容器（默认推荐 `minimal`）**：零安装秒用（纯 Python 标准库 + 豆包原生多模态识图 + HTML/Chrome 排版）；仅当要高保真原位写回 `.docx/.xlsx` 时才按需选 `core-lite`（~90MB），**默认不装** RapidOCR / LibreOffice / Docling。
-   - **本机电脑 macOS / Windows / Linux（默认推荐 `core-lite`，零 PyTorch 依赖）**：
-     - `core-lite`（~90MB，推荐）：独立 `.venv` + Word/Excel/PDF 高保真原位回填（不污染系统 Python，无 `uv` 自动回退 `python3 -m venv`；图片/扫描件默认走豆包/宿主多模态视觉模型）
-     - `libreoffice`（~600MB，可选）：老版 `.doc/.xls` 升格与转 PDF 验真
-     - `typst`（~40MB，可选）/ `babeldoc`（~200MB，可选）：百页双语手册秒级编译 / 复杂多栏数字 PDF 直翻
-     - `ocr`（~150MB，纯离线兜底可选）：仅当宿主无视觉识图能力或需 100% 离线跑图时才装 RapidOCR；`docling`（依赖 PyTorch 约 1.5GB，易出兼容问题）已移出推荐与 `--setup pro` 套餐，默认不再推荐安装。
+   - **豆包云电脑 / 受限容器（0MB 轻装高成功率路线，默认 `minimal`）**：零安装秒用（纯 Python 标准库 + 豆包原生多模态识图 + 5 套双向工业词库 + HTML/Chrome 原版式保护/图文重排），零依赖冲突、高成功率交付；仅当要原位改写 `.docx/.xlsx` 时才按需选 `core-lite`（~90MB）。
+   - **本机电脑 macOS / Windows / Linux（免 PyTorch 原位主力路线，默认 `core-lite`）**：
+     - `core-lite`（~90MB，推荐）：独立 `.venv` + Word/Excel/PDF 手术级原位回填（零白膏药 `fill=False`，不污染系统 Python；图片/扫描件默认走豆包/宿主多模态视觉模型）
+     - `babeldoc`（~200MB，推荐可选，免 PyTorch）：复杂多栏电子 PDF 原位直翻（`pdf2zh_next`，自动透传 `--ignore-cache` 防串密、`--no-dual`、`--translate-table-text` 与双向术语 CSV，绝不传 `--ocr-workaround`）
+     - `libreoffice`（~600MB，可选）/ `typst`（~40MB，可选）：老版 `.doc/.xls` 升格验真 / 百页双语手册秒级编译
+     - `ocr`（~150MB，纯离线兜底可选）：仅无视觉模型或 100% 离线跑图时才装 RapidOCR；`docling`（依赖 PyTorch ~1.5GB）已移出推荐。
 
 ```bash
 bash "$SKILL_DIR/scripts/doctor.sh" --setup minimal                                # 云电脑/零安装模式（默认走豆包多模态）
@@ -57,19 +57,19 @@ bash "$SKILL_DIR/scripts/doctor.sh" --setup core                                
 
 ## Procedure（5 步闭环）
 
-1. **探查文件与环境（零改动）**：统一经 `doctor.sh run` 调用（自动优先用独立 `.venv`，无则回退系统 Python）：
+1. **全页体检文件与环境（零改动）**：`probe.py` 对 `<=150` 页 PDF 做**全页扫描**（输出 `needs_ocr_pages`、`landscape_pages`、`vector_text_pages`，绝不漏查后页纯图扫描页）：
 
 ```bash
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/probe.py" <输入文件或目录> --out work/probe.json
 ```
 
-2. **自动推荐最佳实践 + 对比预览选型**：按探查结果给出逐文件可执行方案，用户一键确认或只改其中一项（详见 [工作流与五维模式](references/workflow-and-modes.md) 与 [内置样式对比预览](examples/mode_comparison_preview.html)）：
-   - **电子件第一默认：原件格式直翻（亦支持任选全部多种样式）**：Word、Excel 与可编辑电子版 PDF **默认优先原件格式直翻**（保原版面/样式/公式/嵌图），同时**同样支持按用户需求切换为下方任意样式**（如双语重排、左原图右中文对开、原版式保护或独立双语对照表）。
-   - **扫描件 / 图片 / 双语版（4 种样式供用户预览后自选，均守住“工程图与密集数值表保留原图，绝不靠 OCR 改错数字”，且须明确提醒精确度、速度与效率差异）**：
-     - **样式 1 · 左原图 + 右中文对开**（`render_preserve_layout.py --mode spread`）：**精确度★★★★★ / 速度与大批量效率最高★★★★★**，左页完整原件零改动、右页干净中文对照与表头导读，最适合几十~几百份大批量或发灰歪斜扫描件。
-     - **样式 2 · 原版式保护模式**（`render_preserve_layout.py --mode inline-footer`）：**单页最像原件★★★★★ / 速度★★★★☆**，正文、图表纯文字表头与图注均原位换矢量中文（保修订黄底与表头底色），仅锁死数值行与工程线条区像素不动，极少压线词才页底简注。
+2. **开工前先问排版方式并讲清区别（混合扫描页逐页分流拼单本）**：按全页体检结果向用户说明各排版模式的区别再开工（详见 [工作流与五维模式](references/workflow-and-modes.md) 与 [内置样式对比预览](examples/mode_comparison_preview.html)）：
+   - **电子件默认原件格式直翻（支持混合扫描页逐页分流拼单本，亦支持任选下方 4 种样式）**：Word/Excel/可编辑 PDF 默认优先原件格式直翻（本机多栏 PDF 推荐 `run-babeldoc` 免 PyTorch 原位路线或 `apply` 零白膏药回填）；若 `probe.py` 检出混合扫描页（如仅第 17 页纯图），电子页走直翻、扫描页走视觉识图+原版式保护，最后用 `splice-pages` 按原页号无损拼成单本 PDF。
+   - **扫描件 / 图片 / 双语版（4 种保原图不改错数字模式，开工前先讲清精确度/速度/版式区别再拍板）**：
+     - **样式 1 · 左原图 + 右中文对开**（`--mode spread`）：**精确度★★★★★ / 速度与大批量效率最高★★★★★**，左页原件零改动、右页中文对照，最适合大批量或发灰歪斜旧件。
+     - **样式 2 · 原版式保护模式**（`--mode inline-footer`）：**单页最像原件★★★★★ / 速度★★★★☆**，自动识别横向/竖向 A4、透传红蓝修订字色与加粗、防单元格腰斩，仅锁数值行与工程线条像素不动。
      - **样式 3 · 图文双语重排版**（`crop_visuals.py` + `render_bilingual_doc.py --layout stacked`）：**精读校对最佳★★★★★ / 速度★★★☆☆**，正文清爽上下双语重排，图表与密集数值表无损裁切嵌入。
-     - **样式 4 · 图文纯中文重排版**（`render_bilingual_doc.py --layout monolingual`）：**扫读最快★★★★★ / 页数近原件**，正文留纯中文、图表保原图无损裁切 + 表头中文导读。
+     - **样式 4 · 图文纯中文重排版**（`--layout monolingual`）：**扫读最快★★★★★ / 页数近原件**，正文留纯中文、图表保原图无损裁切 + 表头导读。
    - **开工前先看预览**：遇到扫描件或大批量任务，先展示 `$SKILL_DIR/examples/mode_comparison_preview.png`（或抽客户文件第 1 页用 `generate_mode_preview.py` 现出对比图）再拍板。
 
 3. **抽取建单与分批翻译**：**每个源文件建独立 `.sqlite` 任务库**（建单时冻结词库快照），按需组合 5 个内置词库包（共 250 条唯一工业术语）：
@@ -107,9 +107,10 @@ bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_xlsx.py" exp
 # Word：lxml 手术回填（保 mc:Ignorable/媒体/域/超链接/书签 + 1-to-1 同步 Fallback + 可选 LibreOffice 验真）
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_docx.py" apply <输入.docx> --db work/docx.sqlite --out work/out.docx --verify-libreoffice
 
-# PDF 原样直翻（可编辑电子版 PDF 默认优先：副本试排保原版面/链接/TOC 并子集化字体，或 BabelDOC 多栏直翻）：
+# PDF 原样直翻与混合扫描页拼单本（零白膏药回填 / 本机免 PyTorch BabelDOC / 无损替换扫描页）：
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_pdf.py" apply <输入.pdf> --db work/pdf.sqlite --out work/out.pdf --overflow-html work/overflow.html
-bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_pdf.py" run-babeldoc <输入.pdf> --out-dir work/babeldoc --packs "$PACKS"
+bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_pdf.py" run-babeldoc <输入.pdf> --out-dir work/babeldoc --packs "$PACKS" --lang-in en --lang-out zh
+bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/adapter_pdf.py" splice-pages work/out.pdf --replace 17=work/p17_preserve.pdf --out work/final_merged.pdf
 
 # 扫描件样式 1（左原图+右中文对开，速度/大批量效率最高）与样式 2（原版式保护，单页最像原件）：
 bash "$SKILL_DIR/scripts/doctor.sh" run "$SKILL_DIR/scripts/render_preserve_layout.py" --source <扫描.pdf> --spec work/preserve_spec.json --out work/spread.pdf --mode spread

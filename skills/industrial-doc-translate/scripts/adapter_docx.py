@@ -203,7 +203,7 @@ def extract_docx(
                     _, src_text, src_masked, dnt = _build_subseg_texts(sub, engine, bool(tr))
                     if tr and dnt and not VERBAL_RE.search(re.sub(r'<x id="P\d+"/>|</?r[^>]*>', "", src_masked)):
                         tr, reason = 0, "dnt_only_locked"
-                    matched = engine.match_terms(plain) if tr else []
+                    matched = engine.match_terms(plain, target_lang=target_lang) if tr else []
                     ckey = mf.make_cache_key(src_text, target_lang, hctx, role, engine.version_tag)
                     conn.execute(
                         "INSERT INTO items(item_id,file_path,file_hash,locator,header_context,column_role,src_text,src_masked,"
