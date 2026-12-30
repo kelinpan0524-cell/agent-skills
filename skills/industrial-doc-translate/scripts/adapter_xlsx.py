@@ -309,7 +309,7 @@ def extract_xlsx(xlsx_path: Path, db_path: Path, pack_paths: list[Path], target_
                         tr, reason = 0, "pure_code_locked"; stats["preserved_code_or_formula"] += 1
                     else: tr, reason = 1, ""
                     s_msk, dnt = engine.mask_dnt(text) if tr else (text, {})
-                    matched = engine.match_terms(text) if tr else []
+                    matched = engine.match_terms(text, target_lang=target_lang) if tr else []
                     ckey = mf.make_cache_key(text, target_lang, hdr, role, engine.version_tag)
                     conn.execute(
                         "INSERT INTO items(item_id,file_path,file_hash,locator,header_context,column_role,src_text,src_masked,"

@@ -19,9 +19,9 @@ import zipfile
 from pathlib import Path
 
 VERSIONS = {
-    "build_version": "1.3.0",
-    "glossary_version": "1.0.0",
-    "template_version": "1.2.0",
+    "build_version": "1.4.0",
+    "glossary_version": "1.2.0",
+    "template_version": "1.3.0",
     "manifest_schema_version": 1,
 }
 
@@ -43,30 +43,13 @@ CHROME_BINS = [
 
 def find_chrome() -> str | None:
     for cand in CHROME_BINS:
-        if os.path.isabs(cand):
-            if Path(cand).exists():
-                return cand
-        else:
-            hit = shutil.which(cand)
-            if hit:
-                return hit
-    for env_var in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
-        base = os.environ.get(env_var)
-        if not base:
-            continue
-        for rel in (
-            "Google/Chrome/Application/chrome.exe",
-            "Chromium/Application/chrome.exe",
-            "Microsoft/Edge/Application/msedge.exe",
-        ):
-            cand_p = Path(base) / rel
-            if cand_p.exists():
-                return str(cand_p)
-    for win_root in (Path("C:/Program Files"), Path("C:/Program Files (x86)")):
-        for rel in ("Google/Chrome/Application/chrome.exe", "Chromium/Application/chrome.exe"):
-            cand_p = win_root / rel
-            if cand_p.exists():
-                return str(cand_p)
+        if os.path.isabs(cand) and Path(cand).exists(): return cand
+        if not os.path.isabs(cand) and (hit := shutil.which(cand)): return hit
+    rels = ("Google/Chrome/Application/chrome.exe", "Chromium/Application/chrome.exe", "Microsoft/Edge/Application/msedge.exe")
+    roots = [Path(v) for k in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA") if (v := os.environ.get(k))] + [Path("C:/Program Files"), Path("C:/Program Files (x86)")]
+    for root in roots:
+        for rel in rels:
+            if (cand_p := root / rel).exists(): return str(cand_p)
     return None
 
 
@@ -199,14 +182,34 @@ def inspect_pdf(path: Path, env: dict) -> dict:
             import pymupdf  # type: ignore
             doc = pymupdf.open(str(path))
             pages = len(doc)
-            sample_n = min(pages, 10)
-            text_pages = sum(1 for i in range(sample_n) if len(doc[i].get_text("text").strip()) > 30)
-            image_pages = sum(1 for i in range(sample_n) if len(doc[i].get_images()) > 0)
-            has_links = any(len(doc[i].get_links()) > 0 for i in range(sample_n))
+            scan_n = pages if pages <= 150 else 150
+            vec_pages, ocr_pages, land_pages, image_pages, has_links = [], [], [], 0, False
+            for i in range(scan_n):
+                pg, p_no = doc[i], i + 1
+                char_cnt = len("".join(pg.get_text("text").split()))
+                img_infos = pg.get_image_info(xrefs=False)
+                img_cnt = max(len(img_infos), len(pg.get_images()))
+                draw_cnt = len(pg.get_drawings())
+                p_area = max(pg.rect.width * pg.rect.height, 1.0)
+                max_cov = max((max(0.0, (im["bbox"][2] - im["bbox"][0]) * (im["bbox"][3] - im["bbox"][1])) / p_area
+                               for im in img_infos if im.get("bbox") and len(im["bbox"]) == 4), default=0.0)
+                has_text = char_cnt >= 15 or (char_cnt > 0 and max_cov < 0.70 and draw_cnt < 80)
+                if has_text: vec_pages.append(p_no)
+                elif img_cnt > 0 or draw_cnt > 10: ocr_pages.append(p_no)
+                if pg.rect.width > pg.rect.height: land_pages.append(p_no)
+                if img_cnt > 0: image_pages += 1
+                if not has_links and len(pg.get_links()) > 0: has_links = True
             doc.close()
-            info.update({"pages": pages, "sampled_text_pages": f"{text_pages}/{sample_n}", "sampled_image_pages": f"{image_pages}/{sample_n}", "has_links": has_links})
-            if text_pages == 0:
+            info.update({
+                "pages": pages, "text_pages": len(vec_pages), "scanned_pages": scan_n, "full_scan": pages <= 150,
+                "sampled_text_pages": f"{len(vec_pages)}/{scan_n}", "sampled_image_pages": f"{image_pages}/{scan_n}",
+                "vector_text_pages": vec_pages, "needs_ocr_pages": ocr_pages, "landscape_pages": land_pages,
+                "has_links": has_links,
+            })
+            if not vec_pages:
                 info["recommended"] = "扫描件/图纸 PDF（不可原位改字）：先看样式对比预览（examples/mode_comparison_preview.png）再选 4 种保原图不改错数字模式：①左原图+右中文对开（速度/批量效率/稳定性最高）；②原版式保护（单页最像原件）；③图文双语重排（精读校对最佳）；④图文纯中文重排（扫读最快）"
+            elif ocr_pages:
+                info["recommended"] = f"混合扫描页 PDF（共 {pages} 页，可编辑文字页 {len(vec_pages)} 页，纯图/扫描页 {ocr_pages}）：建议逐页分流处理——电子文字页走 BabelDOC/原件格式直翻，扫描页 {ocr_pages} 走视觉识图+原版式保护渲染，最后用 adapter_pdf.py splice-pages 按原页号无损合并为单本 PDF（亦支持全本改选对开或图文双语重排）"
             elif pages > 30:
                 info["recommended"] = "大页数电子版 PDF：默认优先原件格式直翻（建议先风险抽样试翻 3 页，再原位直翻）；亦支持改选左原图+右中文对开、原版式保护或图文双语/纯中文重排"
             elif image_pages > 0:
@@ -264,24 +267,17 @@ def inspect_path(target: Path, env: dict) -> list[dict]:
 
 def _assert_safe_out(protected: list[Path], dst: Path) -> None:
     dst_abs = Path(os.path.abspath(str(dst)))
-    try:
-        dst_res = dst.resolve()
-    except OSError:
-        dst_res = dst_abs
+    try: dst_res = dst.resolve()
+    except OSError: dst_res = dst_abs
     for src in protected:
         src_abs = Path(os.path.abspath(str(src)))
-        try:
-            src_res = src.resolve()
-        except OSError:
-            src_res = src_abs
+        try: src_res = src.resolve()
+        except OSError: src_res = src_abs
         same = (src_abs == dst_abs) or (src_res == dst_res)
         if not same and src.exists() and dst.exists():
-            try:
-                same = os.path.samefile(src, dst)
-            except OSError:
-                same = False
-        if same:
-            raise RuntimeError(f"安全门禁（P0-01）：禁止将 --out '{dst}' 写回输入文件 '{src}'！")
+            try: same = os.path.samefile(src, dst)
+            except OSError: same = False
+        if same: raise RuntimeError(f"安全门禁（P0-01）：禁止将 --out '{dst}' 写回输入文件 '{src}'！")
 
 
 def _atomic_write_text(dst: Path, text: str) -> None:

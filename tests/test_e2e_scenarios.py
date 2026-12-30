@@ -1082,13 +1082,17 @@ def run_scenario_2_docx(work_dir: Path, visual_dir: Path | None, env: dict) -> d
         elif "紧固与热处理" in sm: tgt = "Fastening & Heat Treatment"
         elif "子项检验标准" in sm: tgt = "Sub-item inspection criteria as follows:"
         elif "拧紧扭矩" in sm: tgt = "Tightening Torque"
-        elif "锁紧螺母" in sm: tgt = f'85 ±5 N·m ({re.search(r"<x id=\"P\d+\"/>", sm).group(0)} Lock Nut)'
+        elif "锁紧螺母" in sm:
+            px = re.search(r'<x id="P\d+"/>', sm).group(0)
+            tgt = f"85 ±5 N·m ({px} Lock Nut)"
         elif "调质处理" in sm: tgt = "Quenching and Tempering"
         elif "锻件" in sm:
             ps = re.findall(r'<x id="P\d+"/>', sm)
             tgt = f"{ps[0]} Forging, Hardness {ps[1]}"
         elif sm.strip() == "件号": tgt = "Part No."
-        elif "技术规格书" in sm: tgt = f'Demo Industrial Mfg. Co., Ltd. — {re.search(r"<x id=\"P\d+\"/>", sm).group(0)} Spec'
+        elif "技术规格书" in sm:
+            px = re.search(r'<x id="P\d+"/>', sm).group(0)
+            tgt = f"Demo Industrial Mfg. Co., Ltd. — {px} Spec"
         elif "受控示例文档" in sm: tgt = "Controlled Demo Doc — Page "
         elif "页 / 共" in sm: tgt = " of "
         elif sm.strip() == "页": tgt = " Pages"
@@ -1837,7 +1841,7 @@ def run_scenario_5_large_pdf_api_qa(work_dir: Path, env: dict) -> dict:
 def run_scenario_6_budgets_and_packs() -> dict:
     budgets = {
         "adapter_docx.py": 480, "adapter_xlsx.py": 500, "adapter_pdf.py": 460,
-        "manifest.py": 460, "glossary_qa.py": 460, "translate_api.py": 460,
+        "adapter_pdf_rotated.py": 180, "manifest.py": 460, "glossary_qa.py": 460, "translate_api.py": 460,
         "adapter_image.py": 420, "render_beautify.py": 400, "probe.py": 340,
         "crop_visuals.py": 420, "render_bilingual_doc.py": 460,
         "render_preserve_layout.py": 460, "generate_mode_preview.py": 450,
@@ -1913,6 +1917,18 @@ def main() -> int:
         if "6" in wanted: results.append(run_scenario_6_budgets_and_packs())
     print(json.dumps({"python": env["python"], "mode": "full_venv" if env["unlocked"]["L2_ooxml_lxml_inplace"] else "stdlib_fallback", "results": results}, ensure_ascii=False, indent=2))
     return 0
+
+
+def test_e2e_all_scenarios() -> None:
+    env = pr.probe_env()
+    with tempfile.TemporaryDirectory(prefix="idt_e2e_") as td:
+        t = Path(td)
+        run_scenario_1_excel(t, None, env)
+        run_scenario_2_docx(t, None, env)
+        run_scenario_3_pdf_and_beautify(t, None, env)
+        run_scenario_4_images(t, None, env)
+        run_scenario_5_large_pdf_api_qa(t, env)
+        run_scenario_6_budgets_and_packs()
 
 
 if __name__ == "__main__":
